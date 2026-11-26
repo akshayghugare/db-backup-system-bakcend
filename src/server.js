@@ -195,7 +195,10 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 403, { success: false, message: "Requests from other websites are not allowed." });
       return;
     }
-    res.writeHead(204, CORS_PREFLIGHT_HEADERS);
+    // Chrome's Private/Local Network Access: lets the deployed (https) frontend, which is listed in
+    // FRONTEND_ORIGIN, call this backend when it runs on the developer's own computer (http://localhost).
+    const privateNetwork = String(req.headers["access-control-request-private-network"] || "").toLowerCase() === "true";
+    res.writeHead(204, privateNetwork ? { ...CORS_PREFLIGHT_HEADERS, "Access-Control-Allow-Private-Network": "true" } : CORS_PREFLIGHT_HEADERS);
     res.end();
     return;
   }

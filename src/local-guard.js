@@ -3,10 +3,19 @@
 const dns = require("node:dns/promises");
 const net = require("node:net");
 
+const config = require("./config");
 const { AppError } = require("./errors");
 
 const RESTORE_TARGET_NOT_LOCAL_MESSAGE =
   "Restore to staging or remote databases is not allowed. You can only restore backups to the local development database (localhost).";
+
+// On a cloud host, "localhost" is the cloud server itself — it can never reach the PostgreSQL on a developer's computer.
+const RESTORE_ON_CLOUD_MESSAGE =
+  'This backend is running on Render, so "localhost" means the Render server, not your computer, and there is no database there. ' +
+  "Restoring into your local database only works when the backend runs on your own computer: run `npm start` in the backend folder " +
+  "and use the app with the backend at http://localhost:4800.";
+
+const restoreAvailable = () => !config.onRender;
 
 const ALLOWED_RESTORE_HOSTS = new Set(["localhost", "127.0.0.1"]);
 
@@ -29,6 +38,11 @@ const isAllowedRestoreHost = (host) => ALLOWED_RESTORE_HOSTS.has(String(host || 
 
 const assertRestoreHostAllowed = async (host) => {
   if (!isAllowedRestoreHost(host)) throw new AppError(RESTORE_TARGET_NOT_LOCAL_MESSAGE, 403);
+  if (!restoreAvailable()) {
+    const error = new AppError(RESTORE_ON_CLOUD_MESSAGE, 409);
+    error.code = "RESTORE_NEEDS_LOCAL_BACKEND";
+    throw error;
+  }
   const addresses = await dns.lookup(host.trim().toLowerCase(), { all: true }).catch(() => []);
   if (addresses.length === 0 || !addresses.every((entry) => isLoopbackAddress(entry.address))) {
     throw new AppError(RESTORE_TARGET_NOT_LOCAL_MESSAGE, 403);
@@ -49,9 +63,11 @@ const assertConnectedToLocalServer = async (client, { allowDockerLocalDb }) => {
 
 module.exports = {
   ALLOWED_RESTORE_HOSTS,
+  RESTORE_ON_CLOUD_MESSAGE,
   RESTORE_TARGET_NOT_LOCAL_MESSAGE,
   assertConnectedToLocalServer,
   assertRestoreHostAllowed,
   isAllowedRestoreHost,
   isLoopbackAddress,
+  restoreAvailable,
 };

@@ -1,7 +1,7 @@
 "use strict";
 
 const config = require("../config");
-const { ALLOWED_RESTORE_HOSTS, RESTORE_TARGET_NOT_LOCAL_MESSAGE } = require("../local-guard");
+const { ALLOWED_RESTORE_HOSTS, RESTORE_ON_CLOUD_MESSAGE, RESTORE_TARGET_NOT_LOCAL_MESSAGE, restoreAvailable } = require("../local-guard");
 const backupService = require("../services/backup.service");
 const jobsService = require("../services/jobs.service");
 const { validateBackupRestore, validateJobId, validateListTables, validateTestConnection } = require("../validation");
@@ -14,6 +14,8 @@ const getConfig = async (_req, res) => {
       registration_enabled: config.allowRegistration,
       restore_allowed_hosts: [...ALLOWED_RESTORE_HOSTS],
       restore_not_local_message: RESTORE_TARGET_NOT_LOCAL_MESSAGE,
+      restore_available: restoreAvailable(),
+      restore_unavailable_message: restoreAvailable() ? null : RESTORE_ON_CLOUD_MESSAGE,
       steps: jobsService.STEPS,
     },
   });
