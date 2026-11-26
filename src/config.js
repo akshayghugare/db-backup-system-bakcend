@@ -1,0 +1,66 @@
+"use strict";
+
+const crypto = require("node:crypto");
+
+const LOOPBACK_BIND_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const NAME_PATTERN = /^[A-Za-z0-9_$-]+$/;
+
+const readPort = (name, value, fallback) => {
+  const port = Number(value ?? fallback);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${name} must be a number from 1 to 65535 (got "${value}")`);
+  }
+  return port;
+};
+
+const readDatabase = () => {
+  if (!process.env.DB_HOST && process.env.DATABASE_URL) {
+    const url = new URL(process.env.DATABASE_URL);
+    const sslMode = (url.searchParams.get("sslmode") || "").toLowerCase();
+    return {
+      host: url.hostname.replace(/^\[|\]$/g, ""),
+      port: readPort("DATABASE_URL port", url.port || 5432),
+      user: decodeURIComponent(url.username),
+      password: decodeURIComponent(url.password),
+      database: decodeURIComponent(url.pathname.replace(/^\//, "")),
+      ssl: sslMode !== "" && sslMode !== "disable",
+    };
+  }
+  return {
+    host: (process.env.DB_HOST || "localhost").trim(),
+    port: readPort("DB_PORT", process.env.DB_PORT, 5432),
+    user: (process.env.DB_USER || "postgres").trim(),
+    password: process.env.DB_PASSWORD || "",
+    database: (process.env.DB_NAME || "db-backup-local").trim(),
+    ssl: (process.env.DB_SSL || "").trim().toLowerCase() === "true",
+  };
+};
+
+const database = readDatabase();
+if (!NAME_PATTERN.test(database.database)) {
+  throw new Error("DB_NAME can only contain letters, digits, _, $ and -");
+}
+
+const jwtSecretFromEnv = (process.env.JWT_SECRET || "").trim();
+if (jwtSecretFromEnv && jwtSecretFromEnv.length < 32) {
+  throw new Error("JWT_SECRET must be at least 32 characters long.");
+}
+
+const config = {
+  host: (process.env.HOST || "127.0.0.1").trim(),
+  port: readPort("PORT", process.env.PORT, 4800),
+  frontendOrigins: (process.env.FRONTEND_ORIGIN || "http://localhost:5175")
+    .split(",")
+    .map((value) => value.trim().replace(/\/$/, "").toLowerCase())
+    .filter(Boolean),
+  allowDockerLocalDb: (process.env.ALLOW_DOCKER_LOCAL_DB || "").trim().toLowerCase() === "true",
+  allowRegistration: (process.env.ALLOW_REGISTRATION || "true").trim().toLowerCase() !== "false",
+  jwtSecret: jwtSecretFromEnv || crypto.randomBytes(48).toString("base64url"),
+  jwtSecretGenerated: !jwtSecretFromEnv,
+  jwtExpiresIn: (process.env.JWT_EXPIRES_IN || "8h").trim(),
+  database,
+};
+
+config.bindsToLoopback = LOOPBACK_BIND_HOSTS.has(config.host.toLowerCase());
+
+module.exports = config;

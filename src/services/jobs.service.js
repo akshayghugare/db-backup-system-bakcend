@@ -1,0 +1,273 @@
+"use strict";
+
+const crypto = require("node:crypto");
+
+const { pool } = require("../db");
+const { AppError } = require("../errors");
+const backupService = require("./backup.service");
+const historyService = require("./history.service");
+const { COPY_STEPS } = require("./postgres-copier");
+
+const STEPS = ["Connecting and checking both databases", ...COPY_STEPS, "Committing"];
+const STATUS_LABELS = {
+  PENDING: "Processing",
+  IN_PROGRESS: "In Progress",
+  COMPLETED: "Completed",
+  FAILED: "Failed",
+};
+const PERSIST_INTERVAL_MS = 2_000;
+const INTERRUPTED_MESSAGE =
+  "The server stopped while this job was running. PostgreSQL rolled the Restore TO database back, so it was left exactly as it was. Run it again.";
+
+const log = (message) => console.log(`[${new Date().toISOString()}] ${message}`);
+
+let active = null;
+
+const emptyProgress = () => ({
+  current_step: null,
+  step_index: -1,
+  steps_total: STEPS.length,
+  message: "Waiting to start",
+  current_table: null,
+  current_table_estimated_rows: 0,
+  tables_done: 0,
+  tables_total: 0,
+  bytes_copied: 0,
+  rows_copied: 0,
+  data_tables: null,
+  auto_included: [],
+});
+
+const serialize = (job) => {
+  const finished = job.finished_at ? new Date(job.finished_at).getTime() : null;
+  const started = job.started_at ? new Date(job.started_at).getTime() : null;
+  return {
+    id: job.id,
+    status: job.status,
+    status_label: STATUS_LABELS[job.status] ?? job.status,
+    mode: job.mode,
+    source_database: job.source_database,
+    destination_database: job.destination_database,
+    overwrite: job.overwrite,
+    selected_tables: job.selected_tables,
+    progress: job.progress,
+    result: job.result ?? null,
+    error_message: job.error_message ?? null,
+    error_status: job.error_status ?? null,
+    created_at: job.created_at,
+    started_at: job.started_at ?? null,
+    finished_at: job.finished_at ?? null,
+    updated_at: job.updated_at ?? null,
+    duration_ms: started ? (finished ?? Date.now()) - started : 0,
+    steps: STEPS.filter((step) => job.overwrite || step !== "Clearing the destination database"),
+  };
+};
+
+const persist = async (job) => {
+  job.updated_at = new Date().toISOString();
+  job.lastPersist = Date.now();
+  try {
+    await pool.query(
+      `UPDATE backup_jobs
+          SET status = $2, progress = $3, result = $4, error_message = $5, error_status = $6,
+              started_at = $7, finished_at = $8, updated_at = now()
+        WHERE id = $1`,
+      [
+        job.id,
+        job.status,
+        JSON.stringify(job.progress),
+        job.result ? JSON.stringify(job.result) : null,
+        job.error_message ?? null,
+        job.error_status ?? null,
+        job.started_at ?? null,
+        job.finished_at ?? null,
+      ]
+    );
+  } catch (error) {
+    log(`Could not save the status of job ${job.id}: ${error.message}`);
+  }
+};
+
+const persistSoon = (job) => {
+  if (job.persistTimer) return;
+  const wait = Math.max(0, PERSIST_INTERVAL_MS - (Date.now() - (job.lastPersist || 0)));
+  job.persistTimer = setTimeout(() => {
+    job.persistTimer = null;
+    void persist(job);
+  }, wait);
+  job.persistTimer.unref?.();
+};
+
+const persistNow = async (job) => {
+  if (job.persistTimer) {
+    clearTimeout(job.persistTimer);
+    job.persistTimer = null;
+  }
+  await persist(job);
+};
+
+const execute = async (job, body, user) => {
+  const progress = job.progress;
+  try {
+    job.status = "IN_PROGRESS";
+    job.started_at = new Date().toISOString();
+    progress.message = "Starting";
+    await persistNow(job);
+    await historyService.markStarted(job);
+
+    const result = await backupService.backupAndRestore(body, {
+      actor: user.email,
+      onStep: (step) => {
+        progress.current_step = step;
+        progress.step_index = STEPS.indexOf(step);
+        progress.message = step;
+        void persistNow(job);
+      },
+      onProgress: (message) => {
+        progress.message = message;
+        persistSoon(job);
+      },
+      onTable: ({ table, index, total, estimated_rows }) => {
+        progress.current_table = table;
+        progress.current_table_estimated_rows = estimated_rows;
+        progress.tables_done = index;
+        progress.tables_total = total;
+        persistSoon(job);
+      },
+      onBytes: (bytes) => {
+        progress.bytes_copied += bytes;
+        persistSoon(job);
+      },
+      onSelection: ({ data_tables, auto_included }) => {
+        progress.data_tables = data_tables;
+        progress.auto_included = auto_included;
+        persistSoon(job);
+      },
+    });
+
+    job.status = "COMPLETED";
+    job.result = result;
+    progress.rows_copied = result.copied.rows;
+    progress.current_table = null;
+    progress.message = result.message;
+  } catch (error) {
+    job.status = "FAILED";
+    job.error_message = error instanceof AppError ? error.message : "Backup & restore failed unexpectedly. Nothing was changed in the Restore TO database.";
+    job.error_status = error instanceof AppError ? error.statusCode : 500;
+    progress.message = "Failed";
+    if (!(error instanceof AppError)) log(`Job ${job.id} crashed: ${error?.stack || error}`);
+  } finally {
+    job.finished_at = new Date().toISOString();
+    await persistNow(job);
+    await historyService.markFinished(job);
+    if (active === job) active = null;
+    log(`Job ${job.id} finished: ${job.status}`);
+  }
+};
+
+const createJob = async (user, body) => {
+  if (active) {
+    throw new AppError(
+      active.user_id === user.id
+        ? "You already have a backup & restore running. Wait for it to finish."
+        : `Another backup & restore (started by ${active.user_email}) is running. Wait for it to finish.`,
+      409
+    );
+  }
+  await backupService.assertRunnable(body);
+  if (active || backupService.isRunning()) {
+    throw new AppError("A backup & restore is already running. Wait for it to finish.", 409);
+  }
+
+  const job = {
+    id: crypto.randomUUID(),
+    user_id: user.id,
+    user_email: user.email,
+    status: "PENDING",
+    mode: body.mode,
+    source_database: body.from.DB_NAME,
+    destination_database: body.to.DB_NAME,
+    overwrite: body.overwrite_destination,
+    selected_tables: body.mode === "SELECTED" ? body.selected_tables.length : 0,
+    progress: emptyProgress(),
+    created_at: new Date().toISOString(),
+  };
+  active = job;
+  const client = await pool.connect().catch((error) => {
+    active = null;
+    throw error;
+  });
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [job.id, job.user_id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables, JSON.stringify(job.progress)]
+    );
+    await historyService.createEntry(client, { jobId: job.id, user, body });
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    active = null;
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  log(`Job ${job.id} queued by ${user.email}: "${job.source_database}" → "${job.destination_database}"`);
+  setImmediate(() => {
+    execute(job, body, user).catch((error) => log(`Job ${job.id} runner error: ${error?.stack || error}`));
+  });
+  return serialize(job);
+};
+
+const fromRow = (row) => ({ ...row, progress: row.progress ?? emptyProgress() });
+
+const getJob = async (user, id) => {
+  if (active && active.id === id && active.user_id === user.id) return serialize(active);
+  const { rows } = await pool.query(`SELECT * FROM backup_jobs WHERE id = $1 AND user_id = $2`, [id, user.id]);
+  if (!rows[0]) throw new AppError("Job not found", 404);
+  return serialize(fromRow(rows[0]));
+};
+
+const listJobs = async (user, limit = 20) => {
+  const { rows } = await pool.query(
+    `SELECT id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables,
+            progress, error_message, error_status, created_at, started_at, finished_at, updated_at,
+            CASE WHEN result IS NULL THEN NULL
+                 ELSE jsonb_build_object('message', result->'message', 'copied', result->'copied', 'duration_ms', result->'duration_ms') END AS result
+       FROM backup_jobs WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    [user.id, limit]
+  );
+  return rows.map((row) => (active && active.id === row.id ? serialize(active) : serialize(fromRow(row))));
+};
+
+const getActive = (user) => {
+  if (!active) return { job: null, busy: false };
+  if (active.user_id === user.id) return { job: serialize(active), busy: true };
+  return { job: null, busy: true, busy_by: active.user_email };
+};
+
+const recoverInterrupted = async () => {
+  const { rowCount } = await pool.query(
+    `UPDATE backup_jobs
+        SET status = 'FAILED', error_message = $1, error_status = 500, finished_at = now(), updated_at = now()
+      WHERE status IN ('PENDING', 'IN_PROGRESS')`,
+    [INTERRUPTED_MESSAGE]
+  );
+  if (rowCount > 0) log(`Marked ${rowCount} interrupted job(s) as Failed.`);
+  await historyService.markInterrupted(INTERRUPTED_MESSAGE);
+};
+
+const stopActive = async () => {
+  if (!active) return;
+  const job = active;
+  job.status = "FAILED";
+  job.error_message = INTERRUPTED_MESSAGE;
+  job.error_status = 500;
+  job.finished_at = new Date().toISOString();
+  await persistNow(job);
+  await historyService.markFinished(job);
+};
+
+module.exports = { STEPS, createJob, getActive, getJob, listJobs, recoverInterrupted, stopActive };

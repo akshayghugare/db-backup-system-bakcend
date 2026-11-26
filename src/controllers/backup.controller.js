@@ -1,0 +1,62 @@
+"use strict";
+
+const config = require("../config");
+const { ALLOWED_RESTORE_HOSTS, RESTORE_TARGET_NOT_LOCAL_MESSAGE } = require("../local-guard");
+const backupService = require("../services/backup.service");
+const jobsService = require("../services/jobs.service");
+const { validateBackupRestore, validateJobId, validateListTables, validateTestConnection } = require("../validation");
+const { readJsonBody, sendJson, wrap } = require("../http");
+
+const getConfig = async (_req, res) => {
+  sendJson(res, 200, {
+    success: true,
+    data: {
+      registration_enabled: config.allowRegistration,
+      restore_allowed_hosts: [...ALLOWED_RESTORE_HOSTS],
+      restore_not_local_message: RESTORE_TARGET_NOT_LOCAL_MESSAGE,
+      steps: jobsService.STEPS,
+    },
+  });
+};
+
+const testConnection = async (req, res) => {
+  const input = validateTestConnection(await readJsonBody(req));
+  const data = await backupService.testConnection(input);
+  sendJson(res, 200, { success: true, message: "Connected", data });
+};
+
+const listTables = async (req, res) => {
+  const { credentials } = validateListTables(await readJsonBody(req));
+  const data = await backupService.listTables(credentials);
+  sendJson(res, 200, { success: true, data });
+};
+
+const createJob = async (req, res) => {
+  const body = validateBackupRestore(await readJsonBody(req));
+  const job = await jobsService.createJob(req.user, body);
+  sendJson(res, 202, { success: true, message: "Backup & restore started", data: job });
+};
+
+const getJob = async (req, res) => {
+  const job = await jobsService.getJob(req.user, validateJobId(req.params.id));
+  sendJson(res, 200, { success: true, data: job });
+};
+
+const listJobs = async (req, res) => {
+  const jobs = await jobsService.listJobs(req.user);
+  sendJson(res, 200, { success: true, data: jobs });
+};
+
+const getActiveJob = async (req, res) => {
+  sendJson(res, 200, { success: true, data: jobsService.getActive(req.user) });
+};
+
+module.exports = {
+  createJob: wrap(createJob),
+  getActiveJob: wrap(getActiveJob),
+  getConfig: wrap(getConfig),
+  getJob: wrap(getJob),
+  listJobs: wrap(listJobs),
+  listTables: wrap(listTables),
+  testConnection: wrap(testConnection),
+};
