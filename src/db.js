@@ -32,14 +32,40 @@ const createDatabaseIfMissing = async () => {
     await probe.end().catch(() => undefined);
   }
 
-  const maintenance = new Client(connectionOptions("postgres"));
-  await maintenance.connect();
-  try {
-    await maintenance.query(`CREATE DATABASE ${quoteIdent(config.database.database)}`);
-    return true;
-  } finally {
-    await maintenance.end().catch(() => undefined);
+  // Connect to a database that always exists to run CREATE DATABASE. Managed providers differ:
+  // plain PostgreSQL has "postgres", Aiven has "defaultdb", and "template1" exists everywhere.
+  const candidates = ["postgres", "defaultdb", "template1"];
+  let lastError = null;
+  for (const name of candidates) {
+    const maintenance = new Client(connectionOptions(name));
+    try {
+      await maintenance.connect();
+    } catch (error) {
+      lastError = error;
+      await maintenance.end().catch(() => undefined);
+      if (error.code === "3D000") continue; // that maintenance database does not exist here — try the next one
+      throw error;
+    }
+    try {
+      await maintenance.query(`CREATE DATABASE ${quoteIdent(config.database.database)}`);
+      return true;
+    } catch (error) {
+      if (error.code === "42P04") return false; // created by someone else in the meantime
+      if (error.code === "42501") {
+        throw new Error(
+          `The user "${config.database.user}" is not allowed to create the database "${config.database.database}". ` +
+            "Create it in your PostgreSQL provider's console, or set DB_NAME to an existing database (for example defaultdb on Aiven)."
+        );
+      }
+      throw error;
+    } finally {
+      await maintenance.end().catch(() => undefined);
+    }
   }
+  throw new Error(
+    `Could not connect to any maintenance database (${candidates.join(", ")}) to create "${config.database.database}": ${lastError?.message}. ` +
+      "Create the database in your PostgreSQL provider's console, or set DB_NAME to an existing database."
+  );
 };
 
 const assertMigrated = async () => {

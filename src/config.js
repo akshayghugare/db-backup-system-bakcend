@@ -46,9 +46,32 @@ if (jwtSecretFromEnv && jwtSecretFromEnv.length < 32) {
   throw new Error("JWT_SECRET must be at least 32 characters long.");
 }
 
+// Set automatically by Render on every service — you never add these yourself.
+const onRender = (process.env.RENDER || "").trim().toLowerCase() === "true";
+const renderHostname = (process.env.RENDER_EXTERNAL_HOSTNAME || "").trim().toLowerCase();
+const renderUrl = (process.env.RENDER_EXTERNAL_URL || "").trim().replace(/\/+$/, "");
+
+let host = (process.env.HOST || "127.0.0.1").trim();
+let hostOverridden = false;
+if (onRender && LOOPBACK_BIND_HOSTS.has(host.toLowerCase())) {
+  // Render cannot route traffic to a loopback-only server, so HOST=127.0.0.1 would make the deploy hang.
+  host = "0.0.0.0";
+  hostOverridden = true;
+}
+
 const config = {
-  host: (process.env.HOST || "127.0.0.1").trim(),
+  host,
+  hostOverridden,
   port: readPort("PORT", process.env.PORT, 4800),
+  onRender,
+  // Public host name (no port) the server answers on besides localhost, e.g. my-api.onrender.com.
+  publicHosts: renderHostname ? [renderHostname] : [],
+  // Every minute the server calls its own public health URL and logs UP / DOWN (only on Render).
+  uptimeCheck: {
+    enabled: Boolean(renderUrl),
+    url: renderUrl ? `${renderUrl}/api/health` : "",
+    intervalMs: 60_000,
+  },
   frontendOrigins: (process.env.FRONTEND_ORIGIN || "http://localhost:5175")
     .split(",")
     .map((value) => value.trim().replace(/\/$/, "").toLowerCase())

@@ -11,8 +11,13 @@ const backupController = require("./controllers/backup.controller");
 const historyController = require("./controllers/history.controller");
 const adminController = require("./controllers/admin.controller");
 const authService = require("./services/auth.service");
+const healthService = require("./services/health.service");
 const jobsService = require("./services/jobs.service");
+const uptimeService = require("./services/uptime.service");
 const { sendError, sendJson } = require("./http");
+
+const HEALTH_PATHS = new Set(["/api/health", "/healthz"]);
+const stamp = () => new Date().toISOString();
 
 const FRONTEND_DIST = path.resolve(__dirname, "..", "..", "frontend", "dist");
 
@@ -73,7 +78,9 @@ const findRoute = (method, pathname) => {
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
-    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://localhost:${config.port} http://127.0.0.1:${config.port}; ` +
+    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://localhost:${config.port} http://127.0.0.1:${config.port}${config.publicHosts
+      .map((name) => ` https://${name}`)
+      .join("")}; ` +
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
@@ -87,7 +94,15 @@ const allowedHosts = new Set(
     (host) => `${host.toLowerCase()}:${config.port}`
   )
 );
-const allowedOrigins = new Set([...[...allowedHosts].map((host) => `http://${host}`), ...config.frontendOrigins]);
+// Public names (e.g. my-api.onrender.com) arrive without a port behind the hosting provider's proxy.
+const publicHosts = new Set(config.publicHosts);
+const hostAllowed = (host) => allowedHosts.has(host) || publicHosts.has(host.replace(/:\d+$/, ""));
+
+const allowedOrigins = new Set([
+  ...[...allowedHosts].map((host) => `http://${host}`),
+  ...config.publicHosts.map((name) => `https://${name}`),
+  ...config.frontendOrigins,
+]);
 
 const originAllowed = (origin) => !origin || allowedOrigins.has(String(origin).replace(/\/$/, "").toLowerCase());
 
@@ -137,14 +152,33 @@ const serveFrontend = (res, pathname) => {
 const server = http.createServer(async (req, res) => {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
 
+  const method = req.method || "GET";
+  const pathname = (req.url || "/").split("?")[0];
+
+  // Health check: answered before the host check because the platform's health checker
+  // may address the instance by an internal name. It exposes no user data.
+  if (HEALTH_PATHS.has(pathname) && (method === "GET" || method === "HEAD")) {
+    const { statusCode, body } = await healthService.report();
+    if (method === "HEAD") {
+      res.writeHead(statusCode, { "Cache-Control": "no-store" });
+      res.end();
+    } else {
+      applyCors(req, res);
+      sendJson(res, statusCode, body);
+    }
+    return;
+  }
+
   const host = String(req.headers.host || "").toLowerCase();
-  if (!allowedHosts.has(host)) {
-    sendJson(res, 421, { success: false, message: "This server only answers requests addressed to localhost." });
+  if (!hostAllowed(host)) {
+    sendJson(res, 421, {
+      success: false,
+      message: "This server does not answer requests for this host name.",
+    });
     return;
   }
 
   const url = new URL(req.url || "/", `http://${host}`);
-  const method = req.method || "GET";
 
   if (!url.pathname.startsWith("/api/")) {
     if (method !== "GET" && method !== "HEAD") {
@@ -163,6 +197,15 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(204, CORS_PREFLIGHT_HEADERS);
     res.end();
+    return;
+  }
+
+  if (!healthService.isReady() && url.pathname !== "/api/config") {
+    res.setHeader("Retry-After", "10");
+    sendJson(res, 503, {
+      success: false,
+      message: `The server is starting and the database is not ready yet (${healthService.state.message}). Try again in a few seconds.`,
+    });
     return;
   }
 
@@ -191,33 +234,61 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.requestTimeout = 0;
-server.headersTimeout = 60_000;
+// Keep idle connections open longer than the hosting load balancer does, or it may reuse a closed socket (502s).
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
-const start = async () => {
-  try {
-    await assertMigrated();
-  } catch (error) {
-    console.error(
-      `The app database "${config.database.database}" on ${config.database.host}:${config.database.port} is not ready: ${error.message}\n` +
-        "Check DB_HOST, DB_PORT, DB_USER, DB_PASSWORD and DB_NAME in backend/.env, then run: npm run migrate"
-    );
-    process.exit(1);
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 20_000, 30_000];
+let shuttingDown = false;
+
+/**
+ * Checks that the app database is reachable and fully migrated. Migrations and seeds are NOT run here —
+ * run `npm run migrate` / `npm run seed` yourself. Retries instead of exiting, so the server picks the
+ * database up as soon as you have migrated it, without a redeploy.
+ */
+const prepareDatabase = async () => {
+  const where = `"${config.database.database}" on ${config.database.host}:${config.database.port}`;
+  for (let attempt = 1; !shuttingDown; attempt += 1) {
+    healthService.state.attempts = attempt;
+    try {
+      healthService.markStarting("Checking the app database");
+      await assertMigrated();
+      await jobsService.recoverInterrupted().catch((error) => console.error(`Could not check for interrupted jobs: ${error.message}`));
+      healthService.markReady();
+      console.log(`[${stamp()}] App database ${where} is ready — accepting API requests.`);
+      return;
+    } catch (error) {
+      const delay = RETRY_DELAYS_MS[Math.min(attempt - 1, RETRY_DELAYS_MS.length - 1)];
+      healthService.markStarting(error.message);
+      console.error(
+        `[${stamp()}] The app database ${where} is not ready: ${error.message}\n` +
+          "  Check DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME and DB_SSL, and run: npm run migrate. " +
+          `Retrying in ${delay / 1000}s…`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
   }
-  await jobsService.recoverInterrupted().catch((error) => console.error(`Could not check for interrupted jobs: ${error.message}`));
+};
+
+const start = () => {
+  if (config.hostOverridden) console.warn(`HOST=${process.env.HOST} cannot receive traffic on Render — listening on 0.0.0.0 instead.`);
   if (config.jwtSecretGenerated) {
-    console.warn("JWT_SECRET is not set in .env — using a random one. Everyone is signed out whenever the server restarts.");
+    console.warn("JWT_SECRET is not set — using a random one. Everyone is signed out whenever the server restarts. Set JWT_SECRET in the environment.");
   }
+  // Open the port first so the platform sees the service straight away; /api/health reports 503 until the database is ready.
   server.listen(config.port, config.host, () => {
     const shownHost = config.bindsToLoopback ? "localhost" : config.host;
-    console.log(`Database Backup & Restore API is running at http://${shownHost}:${config.port}`);
+    console.log(`Database Backup & Restore API is listening on http://${shownHost}:${config.port}`);
+    if (config.publicHosts.length > 0) console.log(`Public host name(s): ${config.publicHosts.join(", ")}`);
     console.log(`User accounts are stored in "${config.database.database}". Restore TO is limited to localhost / 127.0.0.1.`);
+    void prepareDatabase().then(() => uptimeService.start());
   });
 };
 
-let shuttingDown = false;
 const shutdown = async () => {
   if (shuttingDown) return;
   shuttingDown = true;
+  uptimeService.stop();
   setTimeout(() => process.exit(0), 5000).unref();
   await jobsService.stopActive().catch(() => undefined);
   server.close(() => pool.end().finally(() => process.exit(0)));
@@ -231,4 +302,9 @@ process.on("uncaughtException", (error) => {
   console.error(`[${new Date().toISOString()}] Uncaught exception: ${error?.stack || error}`);
 });
 
-void start();
+server.on("error", (error) => {
+  console.error(`[${stamp()}] Could not listen on ${config.host}:${config.port}: ${error.message}`);
+  process.exit(1);
+});
+
+start();
