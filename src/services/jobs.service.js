@@ -16,6 +16,11 @@ const STATUS_LABELS = {
   FAILED: "Failed",
 };
 const PERSIST_INTERVAL_MS = 2_000;
+// Several backends (Render + every desktop app) can share one app database. A running job refreshes its
+// updated_at every HEARTBEAT_MS; a job silent for longer than STALE_AFTER_MS belongs to a backend that died.
+const HEARTBEAT_MS = 30_000;
+const STALE_AFTER_MS = 3 * 60_000;
+const SWEEP_INTERVAL_MS = 60_000;
 const INTERRUPTED_MESSAGE =
   "The server stopped while this job was running. PostgreSQL rolled the Restore TO database back, so it was left exactly as it was. Run it again.";
 
@@ -108,6 +113,8 @@ const persistNow = async (job) => {
 
 const execute = async (job, body, user) => {
   const progress = job.progress;
+  const heartbeat = setInterval(() => void persist(job), HEARTBEAT_MS);
+  heartbeat.unref?.();
   try {
     job.status = "IN_PROGRESS";
     job.started_at = new Date().toISOString();
@@ -157,6 +164,7 @@ const execute = async (job, body, user) => {
     progress.message = "Failed";
     if (!(error instanceof AppError)) log(`Job ${job.id} crashed: ${error?.stack || error}`);
   } finally {
+    clearInterval(heartbeat);
     job.finished_at = new Date().toISOString();
     await persistNow(job);
     await historyService.markFinished(job);
@@ -248,15 +256,34 @@ const getActive = (user) => {
   return { job: null, busy: true, busy_by: active.user_email };
 };
 
+/**
+ * Marks jobs whose backend died as Failed. Only jobs with no heartbeat for STALE_AFTER_MS are touched,
+ * so a job still running on another computer (desktop app) or on Render is never interrupted.
+ */
 const recoverInterrupted = async () => {
-  const { rowCount } = await pool.query(
+  const { rows } = await pool.query(
     `UPDATE backup_jobs
         SET status = 'FAILED', error_message = $1, error_status = 500, finished_at = now(), updated_at = now()
-      WHERE status IN ('PENDING', 'IN_PROGRESS')`,
-    [INTERRUPTED_MESSAGE]
+      WHERE status IN ('PENDING', 'IN_PROGRESS')
+        AND updated_at < now() - make_interval(secs => $2)
+        AND ($3::uuid IS NULL OR id <> $3::uuid)
+      RETURNING id`,
+    [INTERRUPTED_MESSAGE, STALE_AFTER_MS / 1000, active?.id ?? null]
   );
-  if (rowCount > 0) log(`Marked ${rowCount} interrupted job(s) as Failed.`);
-  await historyService.markInterrupted(INTERRUPTED_MESSAGE);
+  if (rows.length > 0) {
+    log(`Marked ${rows.length} interrupted job(s) as Failed.`);
+    await historyService.markInterrupted(INTERRUPTED_MESSAGE, rows.map((row) => row.id));
+  }
+};
+
+let sweepTimer = null;
+/** Re-checks for dead jobs every minute, so one left behind by a crashed backend does not stay "running" forever. */
+const startStaleSweep = () => {
+  if (sweepTimer) return;
+  sweepTimer = setInterval(() => {
+    recoverInterrupted().catch((error) => log(`Could not check for interrupted jobs: ${error.message}`));
+  }, SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
 };
 
 const stopActive = async () => {
@@ -270,4 +297,4 @@ const stopActive = async () => {
   await historyService.markFinished(job);
 };
 
-module.exports = { STEPS, createJob, getActive, getJob, listJobs, recoverInterrupted, stopActive };
+module.exports = { STEPS, createJob, getActive, getJob, listJobs, recoverInterrupted, startStaleSweep, stopActive };

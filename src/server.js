@@ -257,6 +257,7 @@ const prepareDatabase = async () => {
       healthService.markStarting("Checking the app database");
       await assertMigrated();
       await jobsService.recoverInterrupted().catch((error) => console.error(`Could not check for interrupted jobs: ${error.message}`));
+      jobsService.startStaleSweep();
       healthService.markReady();
       console.log(`[${stamp()}] App database ${where} is ready — accepting API requests.`);
       return;

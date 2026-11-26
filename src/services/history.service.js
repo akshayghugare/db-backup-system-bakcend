@@ -99,14 +99,15 @@ const markFinished = (job) =>
     );
   });
 
-const markInterrupted = (message) =>
+/** Marks the history entries of the given (dead) jobs as Failed. */
+const markInterrupted = (message, jobIds) =>
   pool.query(
     `UPDATE backup_restore_history
         SET status = 'FAILED', error_message = $1, finished_at = now(),
             duration_ms = CASE WHEN started_at IS NULL THEN NULL ELSE (extract(epoch FROM now() - started_at) * 1000)::bigint END,
             updated_at = now()
-      WHERE status IN ('PENDING', 'IN_PROGRESS')`,
-    [message]
+      WHERE status IN ('PENDING', 'IN_PROGRESS') AND job_id = ANY($2::uuid[])`,
+    [message, jobIds]
   );
 
 const toEntry = (row) => ({
