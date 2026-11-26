@@ -68,7 +68,18 @@ const serialize = (job) => {
   };
 };
 
-const persist = async (job) => {
+/**
+ * Saves the job's CURRENT state. Writes for one job are queued one after another: progress saves are
+ * fire-and-forget, and two UPDATEs running at once on different pool connections could otherwise land
+ * out of order — an older "IN_PROGRESS" write overwriting the final "COMPLETED", leaving the run stuck.
+ * Each write reads the job when it actually runs, so the last write always holds the newest state.
+ */
+const persist = (job) => {
+  job.persistChain = (job.persistChain ?? Promise.resolve()).then(() => writeJob(job));
+  return job.persistChain;
+};
+
+const writeJob = async (job) => {
   job.updated_at = new Date().toISOString();
   job.lastPersist = Date.now();
   try {

@@ -2,7 +2,7 @@
 
 const config = require("../config");
 const { AppError } = require("../errors");
-const { assertConnectedToLocalServer, assertRestoreHostAllowed } = require("../local-guard");
+const { assertConnectedToLocalServer, assertRestoreTargetAllowed } = require("../local-guard");
 const {
   assertSupportedVersion,
   close,
@@ -51,7 +51,7 @@ const isUserDatabase = (credentials) =>
 const assertNotUserDatabase = (credentials) => {
   if (isUserDatabase(credentials)) {
     throw new AppError(
-      `Restore TO cannot be "${credentials.DB_NAME}" — that database holds this tool's user accounts. Choose another local database.`,
+      `Restore TO cannot be "${credentials.DB_NAME}" — that database holds this tool's user accounts. Choose another database.`,
       422
     );
   }
@@ -118,15 +118,15 @@ const toAppError = (error, secrets, destinationTouched) => {
   return new AppError(`Backup & restore failed: ${redact(raw, secrets)}.${unchanged}`, 500);
 };
 
-const testConnection = async ({ side, credentials }) => {
+const testConnection = async ({ side, credentials, target = "local" }) => {
   if (side === "to") {
-    await assertRestoreHostAllowed(credentials.DB_HOST);
+    await assertRestoreTargetAllowed(credentials.DB_HOST, target);
     assertNotUserDatabase(credentials);
   }
   const secrets = secretsOf(credentials);
   const client = await connect(credentials, side, secrets, log);
   try {
-    if (side === "to") await assertConnectedToLocalServer(client, config);
+    if (side === "to" && target === "local") await assertConnectedToLocalServer(client, config);
     const info = await fingerprint(client);
     assertSupportedVersion(info, side);
     const contents = await destinationContents(client);
@@ -169,7 +169,11 @@ const listTables = async (credentials) => {
 
 const assertRunnable = async (body) => {
   const { from, to } = body;
-  await assertRestoreHostAllowed(to.DB_HOST);
+  const target = body.restore_target || "local";
+  await assertRestoreTargetAllowed(to.DB_HOST, target);
+  if (target === "remote" && body.confirm_remote_restore !== true) {
+    throw new AppError("Restoring into a deployed database replaces its data — confirm it to continue.", 422);
+  }
   assertNotUserDatabase(to);
   if (body.confirm_destination_name !== to.DB_NAME) {
     throw new AppError(
@@ -253,7 +257,7 @@ const backupAndRestore = async (
 
   try {
     log(
-      `Backup & restore started by ${actor}: "${from.DB_NAME}" → "${to.DB_NAME}" ` +
+      `Backup & restore started by ${actor}: "${from.DB_NAME}" → "${to.DB_NAME}" (${body.restore_target === "remote" ? `DEPLOYED database on ${to.DB_HOST}` : "local database"}) ` +
         `(${body.mode === "SELECTED" ? `${body.selected_tables.length} selected tables` : "all tables"}, overwrite allowed: ${body.overwrite_destination})`
     );
 
@@ -262,7 +266,7 @@ const backupAndRestore = async (
     source = await connect(from, "from", secrets, log, report);
     report("Connecting to Restore TO");
     destination = await connect(to, "to", secrets, log, report);
-    await assertConnectedToLocalServer(destination, config);
+    if ((body.restore_target || "local") === "local") await assertConnectedToLocalServer(destination, config);
     report("Checking both databases");
 
     const sourceInfo = await fingerprint(source);
@@ -293,7 +297,7 @@ const backupAndRestore = async (
     const missingExtensions = await missingDestinationExtensions(destination, await sourceExtensions(source));
     if (missingExtensions.length > 0) {
       throw new AppError(
-        `The Restore TO server cannot install these PostgreSQL extensions that the source uses: ${missingExtensions.join(", ")}. Install them on the local PostgreSQL server first.`,
+        `The Restore TO server cannot install these PostgreSQL extensions that the source uses: ${missingExtensions.join(", ")}. Install them on the Restore TO PostgreSQL server first.`,
         422
       );
     }

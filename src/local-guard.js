@@ -11,11 +11,15 @@ const RESTORE_TARGET_NOT_LOCAL_MESSAGE =
 
 // On a cloud host, "localhost" is the cloud server itself — it can never reach the PostgreSQL on a developer's computer.
 const RESTORE_ON_CLOUD_MESSAGE =
-  'This backend is running on Render, so "localhost" means the Render server, not your computer, and there is no database there. ' +
-  "Restoring into your local database only works when the backend runs on your own computer: run `npm start` in the backend folder " +
-  "and use the app with the backend at http://localhost:4800.";
+  'This server runs in the cloud (Render), so "localhost" means the Render server, not your computer, and there is no database there. ' +
+  'To restore into your local database, use the desktop app. To restore into a deployed database (staging, production…), choose "Deployed database".';
 
-const restoreAvailable = () => !config.onRender;
+const REMOTE_TARGET_IS_LOCAL_MESSAGE =
+  'This host points to this computer. For a database on this computer choose "Local database"; "Deployed database" is for staging, production and other servers.';
+
+/** Local restores need the backend to run on the same computer as the database (desktop app / npm start), not on Render. */
+const localRestoreAvailable = () => !config.onRender;
+const restoreAvailable = localRestoreAvailable;
 
 const ALLOWED_RESTORE_HOSTS = new Set(["localhost", "127.0.0.1"]);
 
@@ -49,6 +53,19 @@ const assertRestoreHostAllowed = async (host) => {
   }
 };
 
+/** "Deployed database" target: any server except this computer. */
+const assertRemoteHostAllowed = async (host) => {
+  const name = String(host || "").trim().toLowerCase();
+  if (isAllowedRestoreHost(name) || name === "::1" || name === "[::1]") throw new AppError(REMOTE_TARGET_IS_LOCAL_MESSAGE, 422);
+  const addresses = await dns.lookup(name, { all: true }).catch(() => []);
+  if (addresses.length > 0 && addresses.every((entry) => isLoopbackAddress(entry.address))) {
+    throw new AppError(REMOTE_TARGET_IS_LOCAL_MESSAGE, 422);
+  }
+};
+
+/** Checks the Restore TO host for the chosen target before connecting. */
+const assertRestoreTargetAllowed = (host, target) => (target === "remote" ? assertRemoteHostAllowed(host) : assertRestoreHostAllowed(host));
+
 const assertConnectedToLocalServer = async (client, { allowDockerLocalDb }) => {
   const { rows } = await client.query(`SELECT host(inet_server_addr()) AS address`);
   const address = rows[0]?.address ?? null;
@@ -66,8 +83,11 @@ module.exports = {
   RESTORE_ON_CLOUD_MESSAGE,
   RESTORE_TARGET_NOT_LOCAL_MESSAGE,
   assertConnectedToLocalServer,
+  assertRemoteHostAllowed,
   assertRestoreHostAllowed,
+  assertRestoreTargetAllowed,
   isAllowedRestoreHost,
   isLoopbackAddress,
+  localRestoreAvailable,
   restoreAvailable,
 };

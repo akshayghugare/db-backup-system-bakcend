@@ -7,6 +7,15 @@ const NAME_PATTERN = /^[A-Za-z0-9_$-]+$/;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 const SIDE_LABEL = { from: "Backup FROM", to: "Restore TO" };
+// Where Restore TO points: "local" = a database on the computer running the backend (localhost only),
+// "remote" = a deployed database (staging, production…). Defaults to "local" for older clients.
+const RESTORE_TARGETS = new Set(["local", "remote"]);
+
+const validateRestoreTarget = (value) => {
+  const target = value === undefined || value === null || value === "" ? "local" : value;
+  if (!RESTORE_TARGETS.has(target)) throw new AppError('restore_target must be "local" or "remote"', 422);
+  return target;
+};
 
 const isPlainObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -50,7 +59,11 @@ const validateCredentials = (input, side) => {
 const validateTestConnection = (body) => {
   if (!isPlainObject(body)) throw new AppError("The request body must be a JSON object", 422);
   if (body.side !== "from" && body.side !== "to") throw new AppError('side must be "from" or "to"', 422);
-  return { side: body.side, credentials: validateCredentials(body.credentials, body.side) };
+  return {
+    side: body.side,
+    credentials: validateCredentials(body.credentials, body.side),
+    target: body.side === "to" ? validateRestoreTarget(body.restore_target) : null,
+  };
 };
 
 const validateBackupRestore = (body) => {
@@ -67,9 +80,18 @@ const validateBackupRestore = (body) => {
   const mode = body.mode === undefined ? "FULL" : body.mode;
   if (mode !== "FULL" && mode !== "SELECTED") throw new AppError('mode must be "FULL" or "SELECTED"', 422);
   const selected = mode === "SELECTED" ? validateSelectedTables(body.selected_tables) : [];
+  const restoreTarget = validateRestoreTarget(body.restore_target);
+  if (restoreTarget === "remote" && body.confirm_remote_restore !== true) {
+    throw new AppError(
+      "Restoring into a deployed database replaces its data. Tick the confirmation (confirm_remote_restore) to continue.",
+      422
+    );
+  }
   return {
     from,
     to,
+    restore_target: restoreTarget,
+    confirm_remote_restore: body.confirm_remote_restore === true,
     mode,
     selected_tables: selected,
     overwrite_destination: body.overwrite_destination === true,

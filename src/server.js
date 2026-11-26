@@ -10,6 +10,7 @@ const authController = require("./controllers/auth.controller");
 const backupController = require("./controllers/backup.controller");
 const historyController = require("./controllers/history.controller");
 const adminController = require("./controllers/admin.controller");
+const desktopController = require("./controllers/desktop.controller");
 const authService = require("./services/auth.service");
 const healthService = require("./services/health.service");
 const jobsService = require("./services/jobs.service");
@@ -34,6 +35,8 @@ const CONTENT_TYPES = {
 
 const ROUTES = {
   "GET /api/config": { handler: backupController.getConfig, auth: false },
+  "GET /api/desktop/download": { handler: desktopController.download, auth: false },
+  "HEAD /api/desktop/download": { handler: desktopController.download, auth: false },
   "POST /api/auth/register": { handler: authController.register, auth: false },
   "POST /api/auth/login": { handler: authController.login, auth: false },
   "GET /api/auth/me": { handler: authController.me, auth: true },
@@ -107,7 +110,7 @@ const allowedOrigins = new Set([
 const originAllowed = (origin) => !origin || allowedOrigins.has(String(origin).replace(/\/$/, "").toLowerCase());
 
 const CORS_PREFLIGHT_HEADERS = {
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
   "Access-Control-Max-Age": "600",
 };
@@ -203,7 +206,8 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (!healthService.isReady() && url.pathname !== "/api/config") {
+  // These two do not need the app database, so they work while it is still connecting.
+  if (!healthService.isReady() && url.pathname !== "/api/config" && url.pathname !== "/api/desktop/download") {
     res.setHeader("Retry-After", "10");
     sendJson(res, 503, {
       success: false,
