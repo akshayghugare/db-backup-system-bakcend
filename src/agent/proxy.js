@@ -13,7 +13,9 @@ const { sendJson } = require("../http");
 const { deviceHeaders } = require("./remote");
 
 const FORWARDED_REQUEST_HEADERS = ["accept", "content-type", "authorization", "stripe-signature"];
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "content-disposition", "retry-after", "last-modified", "content-length"];
+// No content-length / content-encoding: fetch() already decompresses the website's (gzip/br) answer, so the original
+// length would be wrong and cut the body short. Node sends the decompressed body with chunked encoding instead.
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "content-disposition", "retry-after", "last-modified"];
 // Answers whose billing block must say "payments happen on the website" inside the desktop app.
 const BILLING_PATHS = new Set(["/api/billing/me", "/api/billing/plans", "/api/billing/sync", "/api/billing/free-plan", "/api/billing/change-plan", "/api/license/activate"]);
 
