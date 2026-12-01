@@ -5,10 +5,10 @@
  *
  *  - STRIPE_PRICE_ID (optional): the main plan uses this Stripe price. Its amount, currency and interval are read
  *    from Stripe at startup, so the website always shows exactly what Stripe charges.
- *  - A plan without a Stripe price gets a product + recurring price created in your Stripe catalog the first time
- *    it is needed (no more one-off inline prices), so subscriptions, invoices and the customer portal all show it.
- *  - Stripe prices cannot be edited. When an admin changes a plan's price or billing period, a NEW price is created
- *    on the same product and made its default; existing subscribers stay on the old price (normal Stripe behaviour).
+ *  - The whole app uses ONE Stripe product ("DB Backup & Restore", metadata app=db-backup-restore). Every plan is a
+ *    recurring price on it (price metadata plan_id), created the first time it is needed.
+ *  - Stripe prices cannot be edited. When an admin changes a plan's price or billing period, a NEW price is added
+ *    to the product and the old one archived; existing subscribers stay on the old price (normal Stripe behaviour).
  */
 
 const config = require("../config");
@@ -71,8 +71,68 @@ const linkPrice = async (planId, priceId) => {
   return rows[0];
 };
 
-const createPrice = (productId, plan) =>
-  stripeRequest("POST", "/prices", {
+/* ------------------------------------------------------------------ */
+/* One Stripe product for the whole app; every plan is a price on it.   */
+/* ------------------------------------------------------------------ */
+
+const APP_TAG = "db-backup-restore";
+const PRODUCT_NAME = "DB Backup & Restore";
+
+/** All objects of a Stripe list endpoint (follows has_more). */
+const listAll = async (path, params = {}) => {
+  const items = [];
+  let startingAfter;
+  for (let page = 0; page < 20; page += 1) {
+    const result = await stripeRequest("GET", path, { limit: 100, ...params, ...(startingAfter ? { starting_after: startingAfter } : {}) });
+    items.push(...result.data);
+    if (!result.has_more || result.data.length === 0) break;
+    startingAfter = result.data[result.data.length - 1].id;
+  }
+  return items;
+};
+
+/**
+ * Finds the app's single product (metadata app=db-backup-restore). Older versions created one product per plan
+ * (metadata plan_id); the oldest of those is adopted so existing subscriptions stay where they are. Only when
+ * nothing exists is a product created. Every server (website, other databases) finds the same product.
+ */
+const findOrCreateProduct = async () => {
+  const products = (await listAll("/products", { active: true })).sort((a, b) => a.created - b.created);
+  const tagged = products.find((product) => product.metadata?.app === APP_TAG);
+  if (tagged) return tagged.id;
+  const legacy = products.find((product) => product.metadata?.plan_id);
+  if (legacy) {
+    await stripeRequest("POST", `/products/${encodeURIComponent(legacy.id)}`, { name: PRODUCT_NAME, metadata: { app: APP_TAG, plan_id: "" } });
+    log(`Stripe: using product ${legacy.id} as the single "${PRODUCT_NAME}" product for all plans`);
+    return legacy.id;
+  }
+  const created = await stripeRequest("POST", "/products", { name: PRODUCT_NAME, metadata: { app: APP_TAG } });
+  log(`Stripe: created the "${PRODUCT_NAME}" product ${created.id} (all plans are prices on it)`);
+  return created.id;
+};
+
+let productPromise = null;
+const catalogProduct = () => {
+  if (!productPromise) productPromise = findOrCreateProduct().catch((error) => ((productPromise = null), Promise.reject(error)));
+  return productPromise;
+};
+
+const samePrice = (price, plan) =>
+  price.metadata?.plan_id === plan.id &&
+  price.unit_amount === plan.amount_minor &&
+  String(price.currency).toUpperCase() === String(plan.currency).toUpperCase() &&
+  price.recurring?.interval === plan.billing_interval &&
+  (price.recurring?.interval_count || 1) === (plan.interval_count || 1);
+
+/** The plan's price on the app product: reuses a matching one (unarchiving it if needed), otherwise creates it. */
+const findOrCreatePrice = async (productId, plan) => {
+  const existing = (await listAll("/prices", { product: productId })).find((price) => samePrice(price, plan));
+  if (existing) {
+    if (!existing.active) await stripeRequest("POST", `/prices/${encodeURIComponent(existing.id)}`, { active: true });
+    if (existing.nickname !== plan.name) await stripeRequest("POST", `/prices/${encodeURIComponent(existing.id)}`, { nickname: plan.name }).catch(() => undefined);
+    return existing;
+  }
+  return stripeRequest("POST", "/prices", {
     product: productId,
     currency: plan.currency.toLowerCase(),
     unit_amount: plan.amount_minor,
@@ -80,36 +140,54 @@ const createPrice = (productId, plan) =>
     nickname: plan.name,
     metadata: { plan_id: plan.id },
   });
+};
 
-/** Returns the plan's Stripe price id, creating the product and price in Stripe if the plan has none yet. */
+const savePlanPrice = (planId, productId, priceId) =>
+  pool.query(`UPDATE subscription_plans SET stripe_product_id = $2, stripe_price_id = $3, updated_at = now() WHERE id = $1`, [planId, productId, priceId]);
+
+/** Returns the plan's Stripe price id, adding a price for it to the app product if the plan has none yet. */
 const ensurePlanPrice = async (plan) => {
   if (plan.stripe_price_id) return plan.stripe_price_id;
-  let productId = plan.stripe_product_id;
-  if (!productId) {
-    const product = await stripeRequest("POST", "/products", {
-      name: `DB Backup & Restore — ${plan.name}`,
-      ...(plan.description ? { description: plan.description } : {}),
-      metadata: { plan_id: plan.id },
-    });
-    productId = product.id;
-  }
-  const price = await createPrice(productId, plan);
-  await stripeRequest("POST", `/products/${encodeURIComponent(productId)}`, { default_price: price.id }).catch(() => undefined);
-  await pool.query(`UPDATE subscription_plans SET stripe_product_id = $2, stripe_price_id = $3, updated_at = now() WHERE id = $1`, [plan.id, productId, price.id]);
-  log(`Created Stripe price ${price.id} for plan "${plan.name}"`);
+  const productId = await catalogProduct();
+  const price = await findOrCreatePrice(productId, plan);
+  await savePlanPrice(plan.id, productId, price.id);
+  log(`Stripe price ${price.id} for plan "${plan.name}" (${plan.currency} ${plan.amount_minor / 100} / ${plan.billing_interval})`);
   return price.id;
 };
 
 /**
- * The plan's price or billing period changed: create a new Stripe price on the same product and make it the
- * product's default. Returns { stripe_product_id, stripe_price_id } to store. Existing subscriptions keep their price.
+ * The plan's price or billing period changed: add the new price to the app product and archive the plan's old
+ * one there (Stripe prices cannot be edited). Existing subscribers keep paying the old price until they change plan.
+ * Returns { stripe_product_id, stripe_price_id } to store.
  */
 const replacePrice = async (plan) => {
-  if (!plan.stripe_product_id) return null; // not in Stripe yet — created on first checkout
-  const price = await createPrice(plan.stripe_product_id, plan);
-  await stripeRequest("POST", `/products/${encodeURIComponent(plan.stripe_product_id)}`, { default_price: price.id }).catch(() => undefined);
+  const productId = await catalogProduct();
+  const price = await findOrCreatePrice(productId, plan);
+  const old = plan.stripe_price_id;
+  if (old && old !== price.id && plan.stripe_product_id === productId) {
+    const product = await stripeRequest("GET", `/products/${encodeURIComponent(productId)}`).catch(() => null);
+    if (idOf(product?.default_price) === old) await stripeRequest("POST", `/products/${encodeURIComponent(productId)}`, { default_price: price.id }).catch(() => undefined);
+    await stripeRequest("POST", `/prices/${encodeURIComponent(old)}`, { active: false }).catch(() => undefined);
+  }
   log(`New Stripe price ${price.id} for plan "${plan.name}" (${plan.currency} ${plan.amount_minor / 100} / ${plan.billing_interval})`);
-  return { stripe_product_id: plan.stripe_product_id, stripe_price_id: price.id };
+  return { stripe_product_id: productId, stripe_price_id: price.id };
+};
+
+/**
+ * Startup: plans still on an old per-plan product (created by an older version) move to a price on the app product.
+ * A plan an admin linked by hand to a price of some other product (no plan_id tag on it) is left alone.
+ */
+const syncCatalog = async () => {
+  if (!isConfigured()) return;
+  const productId = await catalogProduct();
+  const { rows } = await pool.query(`SELECT * FROM subscription_plans WHERE stripe_product_id IS NOT NULL AND stripe_product_id <> $1`, [productId]);
+  for (const plan of rows) {
+    const product = await stripeRequest("GET", `/products/${encodeURIComponent(plan.stripe_product_id)}`).catch(() => null);
+    if (product && !product.metadata?.plan_id) continue;
+    const price = await findOrCreatePrice(productId, plan);
+    await savePlanPrice(plan.id, productId, price.id);
+    log(`Stripe: plan "${plan.name}" now uses price ${price.id} on the "${PRODUCT_NAME}" product`);
+  }
 };
 
 /** STRIPE_PRICE_ID → the main plan (startup). Keeps the plan's amount/interval equal to what Stripe charges. */
@@ -130,4 +208,17 @@ const syncConfiguredPrice = async () => {
   return row;
 };
 
-module.exports = { PRICE_ID_PATTERN, configProblems, ensurePlanPrice, fetchUsablePrice, linkPrice, planRow, replacePrice, syncConfiguredPrice };
+module.exports = {
+  APP_TAG,
+  PRICE_ID_PATTERN,
+  catalogProduct,
+  configProblems,
+  ensurePlanPrice,
+  fetchUsablePrice,
+  linkPrice,
+  listAll,
+  planRow,
+  replacePrice,
+  syncCatalog,
+  syncConfiguredPrice,
+};

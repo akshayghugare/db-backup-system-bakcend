@@ -324,7 +324,11 @@ const prepareDatabase = async () => {
       // Stripe: report setting problems and use STRIPE_PRICE_ID for the main plan.
       const stripeCatalog = require("./services/stripe-catalog.service");
       for (const problem of stripeCatalog.configProblems()) console.warn(`[${stamp()}] Stripe: ${problem}`);
-      stripeCatalog.syncConfiguredPrice().catch((error) => console.error(`[${stamp()}] Stripe: could not use STRIPE_PRICE_ID: ${error.message}`));
+      stripeCatalog
+        .syncConfiguredPrice()
+        .catch((error) => console.error(`[${stamp()}] Stripe: could not use STRIPE_PRICE_ID: ${error.message}`))
+        .then(() => stripeCatalog.syncCatalog())
+        .catch((error) => console.error(`[${stamp()}] Stripe: could not check the product catalog: ${error.message}`));
       console.log(`[${stamp()}] App database ${where} is ready — accepting API requests.`);
       return;
     } catch (error) {
