@@ -4,7 +4,7 @@ const { AppError } = require("./errors");
 
 const MAX_BODY_BYTES = 64 * 1024;
 
-const readJsonBody = (req) =>
+const readJsonBody = (req, maxBytes = MAX_BODY_BYTES) =>
   new Promise((resolve, reject) => {
     const type = String(req.headers["content-type"] || "").toLowerCase();
     if (!type.startsWith("application/json")) {
@@ -15,7 +15,7 @@ const readJsonBody = (req) =>
     const chunks = [];
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(new AppError("The request body is too large", 413));
         req.destroy();
         return;
@@ -29,6 +29,24 @@ const readJsonBody = (req) =>
         reject(new AppError("The request body is not valid JSON", 400));
       }
     });
+    req.on("error", () => reject(new AppError("The request could not be read", 400)));
+  });
+
+/** Reads the exact request bytes (Stripe webhooks are signed over the raw body). */
+const readRawBody = (req, maxBytes = 1024 * 1024) =>
+  new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new AppError("The request body is too large", 413));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", () => reject(new AppError("The request could not be read", 400)));
   });
 
@@ -63,4 +81,4 @@ const wrap = (handler) => async (req, res) => {
   }
 };
 
-module.exports = { readJsonBody, sendError, sendJson, wrap };
+module.exports = { readJsonBody, readRawBody, sendError, sendJson, wrap };

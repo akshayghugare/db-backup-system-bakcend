@@ -7,6 +7,7 @@ const config = require("../config");
 const { pool } = require("../db");
 const { AppError } = require("../errors");
 const { burnTime, hashPassword, verifyPassword } = require("./password.service");
+const { getSettings } = require("./settings.service");
 
 const ISSUER = "db-backup-local";
 const AUDIENCE = "db-backup-local";
@@ -20,6 +21,17 @@ const publicUser = (row) => ({
   created_at: row.created_at,
   last_login_at: row.last_login_at,
 });
+
+/** One mailbox written differently (Gmail dots, +tags) counts as one person — stops free-run farming with aliases. */
+const canonicalEmail = (email) => {
+  const [local = "", domain = ""] = String(email).toLowerCase().split("@");
+  const base = local.split("+")[0];
+  if (domain === "gmail.com" || domain === "googlemail.com") return `${base.replace(/./g, "")}@gmail.com`;
+  return `${base}@${domain}`;
+};
+
+const BLOCKED_MESSAGE = "Your account has been blocked by an admin, so you cannot use the website or the desktop app. Contact an admin if this is a mistake.";
+const blockedError = (reason) => new AppError(reason ? `${BLOCKED_MESSAGE} Reason: ${reason}` : BLOCKED_MESSAGE, 403, "ACCOUNT_BLOCKED");
 
 const NOT_APPROVED_MESSAGES = {
   PENDING: "You are not verified by an admin yet. You can use Backup & Restore once an admin approves your account.",
@@ -53,13 +65,17 @@ const register = async ({ name, email, password }) => {
   if (!config.allowRegistration) {
     throw new AppError("Registration is turned off on this server (ALLOW_REGISTRATION=false).", 403);
   }
+  const canonical = canonicalEmail(email);
+  const duplicate = await pool.query(`SELECT 1 FROM users WHERE email_canonical = $1 OR lower(email) = lower($2) LIMIT 1`, [canonical, email]);
+  if (duplicate.rows[0]) throw new AppError("An account with this email already exists. Sign in instead.", 409);
+  const settings = await getSettings();
   const passwordHash = await hashPassword(password);
   try {
     const { rows } = await pool.query(
-      `INSERT INTO users (id, name, email, password_hash, last_login_at)
-       VALUES ($1, $2, $3, $4, now())
+      `INSERT INTO users (id, name, email, password_hash, last_login_at, email_canonical, free_uses_reset_at, approval_status)
+       VALUES ($1, $2, $3, $4, now(), $5, now(), $6)
        RETURNING id, name, email, role, approval_status, created_at, last_login_at`,
-      [crypto.randomUUID(), name, email, passwordHash]
+      [crypto.randomUUID(), name, email, passwordHash, canonical, settings.auto_approve_new_users ? "APPROVED" : "PENDING"]
     );
     const user = publicUser(rows[0]);
     return { user, ...issueToken(user) };
@@ -71,7 +87,7 @@ const register = async ({ name, email, password }) => {
 
 const login = async ({ email, password }) => {
   const { rows } = await pool.query(
-    `SELECT id, name, email, role, approval_status, password_hash, created_at, last_login_at FROM users WHERE lower(email) = lower($1)`,
+    `SELECT id, name, email, role, approval_status, password_hash, created_at, last_login_at, blocked_at, blocked_reason FROM users WHERE lower(email) = lower($1)`,
     [email]
   );
   const row = rows[0];
@@ -82,6 +98,7 @@ const login = async ({ email, password }) => {
   if (!(await verifyPassword(password, row.password_hash))) {
     throw new AppError("The email or password is wrong.", 401);
   }
+  if (row.blocked_at) throw blockedError(row.blocked_reason);
   const updated = await pool.query(
     `UPDATE users SET last_login_at = now() WHERE id = $1 RETURNING id, name, email, role, approval_status, created_at, last_login_at`,
     [row.id]
@@ -103,11 +120,12 @@ const authenticate = async (authorizationHeader) => {
     );
   }
   const { rows } = await pool.query(
-    `SELECT id, name, email, role, approval_status, created_at, last_login_at FROM users WHERE id = $1`,
+    `SELECT id, name, email, role, approval_status, created_at, last_login_at, blocked_at, blocked_reason FROM users WHERE id = $1`,
     [payload.sub]
   );
   if (!rows[0]) throw new AppError("This account no longer exists. Sign in again.", 401);
+  if (rows[0].blocked_at) throw blockedError(rows[0].blocked_reason);
   return publicUser(rows[0]);
 };
 
-module.exports = { assertAccess, authenticate, login, publicUser, register };
+module.exports = { assertAccess, authenticate, canonicalEmail, login, publicUser, register };

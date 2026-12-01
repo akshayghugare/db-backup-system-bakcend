@@ -82,6 +82,27 @@ const config = {
   jwtSecretGenerated: !jwtSecretFromEnv,
   jwtExpiresIn: (process.env.JWT_EXPIRES_IN || "8h").trim(),
   database,
+  // Subscriptions (Stripe). Without STRIPE_SECRET_KEY the upgrade buttons report "payments not set up".
+  stripe: {
+    secretKey: (process.env.STRIPE_SECRET_KEY || "").trim(),
+    webhookSecret: (process.env.STRIPE_WEBHOOK_SECRET || "").trim(),
+    // Public key (pk_test_… / pk_live_…). Safe to show in the browser; hosted Checkout does not need it, but it is
+    // exposed to the frontend for future Stripe.js use and checked against the secret key's mode.
+    publishableKey: (process.env.STRIPE_PUBLISHABLE_KEY || "").trim(),
+    // Optional: the Stripe price (price_…) of the main plan. Its amount, currency and interval are read from Stripe.
+    priceId: (process.env.STRIPE_PRICE_ID || "").trim(),
+  },
+  // Where people subscribe when this server cannot take payments itself (the desktop app's local backend):
+  // the website's address, opened in the browser. Set by the desktop app; empty on the website.
+  billingUrl: (process.env.BILLING_URL || "").trim().replace(/\/+$/, ""),
+  // Encrypts stored license keys so their owner can view them again. Falls back to JWT_SECRET.
+  licenseSecret: (process.env.LICENSE_SECRET || process.env.JWT_SECRET || "").trim() || null,
+  // Desktop app only: the local agent runs copies on this computer and sends everything else to the website API.
+  agent: {
+    remoteUrl: (process.env.AGENT_REMOTE_URL || "").trim().replace(/\/+$/, ""),
+    deviceId: (process.env.DEVICE_ID || "").trim().toLowerCase(),
+    deviceName: (process.env.DEVICE_NAME || "").trim().slice(0, 120),
+  },
 };
 
 config.bindsToLoopback = LOOPBACK_BIND_HOSTS.has(config.host.toLowerCase());

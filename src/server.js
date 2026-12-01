@@ -11,6 +11,10 @@ const backupController = require("./controllers/backup.controller");
 const historyController = require("./controllers/history.controller");
 const adminController = require("./controllers/admin.controller");
 const desktopController = require("./controllers/desktop.controller");
+const subscriptionController = require("./controllers/subscription.controller");
+const billingController = require("./controllers/billing.controller");
+const licenseController = require("./controllers/license.controller");
+const agentController = require("./controllers/agent.controller");
 const authService = require("./services/auth.service");
 const healthService = require("./services/health.service");
 const jobsService = require("./services/jobs.service");
@@ -21,6 +25,10 @@ const HEALTH_PATHS = new Set(["/api/health", "/healthz"]);
 const stamp = () => new Date().toISOString();
 
 const FRONTEND_DIST = path.resolve(__dirname, "..", "..", "frontend", "dist");
+
+// Desktop app: no app database here — copies run on this computer, everything else goes to the website API.
+const agentMode = Boolean(config.agent.remoteUrl);
+const agentRouter = agentMode ? require("./agent/router") : null;
 
 const CONTENT_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -37,6 +45,21 @@ const ROUTES = {
   "GET /api/config": { handler: backupController.getConfig, auth: false },
   "GET /api/desktop/download": { handler: desktopController.download, auth: false },
   "HEAD /api/desktop/download": { handler: desktopController.download, auth: false },
+  "POST /api/desktop/activate": { handler: subscriptionController.activate, auth: false },
+  "POST /api/stripe/webhook": { handler: billingController.webhook, auth: false },
+  "GET /api/billing/plans": { handler: billingController.publicPlans, auth: false },
+  "GET /api/billing/me": { handler: billingController.me, auth: true, access: "approved" },
+  "GET /api/billing/payments": { handler: billingController.payments, auth: true, access: "approved" },
+  "POST /api/billing/checkout": { handler: billingController.checkout, auth: true, access: "approved" },
+  "POST /api/billing/sync": { handler: billingController.sync, auth: true, access: "approved" },
+  "POST /api/billing/portal": { handler: billingController.portal, auth: true, access: "approved" },
+  "POST /api/billing/free-plan": { handler: billingController.freePlan, auth: true, access: "approved" },
+  "POST /api/billing/change-plan": { handler: billingController.changePlan, auth: true, access: "approved" },
+  "GET /api/license": { handler: licenseController.get, auth: true, access: "approved" },
+  "POST /api/license/activate": { handler: licenseController.activate, auth: true, access: "approved" },
+  "POST /api/license/regenerate": { handler: licenseController.regenerate, auth: true, access: "approved" },
+  "POST /api/agent/runs": { handler: agentController.createRun, auth: true, access: "approved" },
+  "GET /api/admin/licenses": { handler: adminController.listLicenses, auth: true, access: "admin" },
   "POST /api/auth/register": { handler: authController.register, auth: false },
   "POST /api/auth/login": { handler: authController.login, auth: false },
   "GET /api/auth/me": { handler: authController.me, auth: true },
@@ -47,6 +70,15 @@ const ROUTES = {
   "GET /api/jobs/active": { handler: backupController.getActiveJob, auth: true, access: "approved" },
   "GET /api/history": { handler: historyController.listHistory, auth: true, access: "approved" },
   "GET /api/admin/users": { handler: adminController.listUsers, auth: true, access: "admin" },
+  "GET /api/admin/billing/overview": { handler: adminController.overview, auth: true, access: "admin" },
+  "GET /api/admin/settings": { handler: adminController.getSettings, auth: true, access: "admin" },
+  "PUT /api/admin/settings": { handler: adminController.updateSettings, auth: true, access: "admin" },
+  "GET /api/admin/plans": { handler: adminController.listPlans, auth: true, access: "admin" },
+  "POST /api/admin/plans": { handler: adminController.createPlan, auth: true, access: "admin" },
+  "GET /api/admin/subscriptions": { handler: adminController.listSubscriptions, auth: true, access: "admin" },
+  "GET /api/admin/payments": { handler: adminController.listPayments, auth: true, access: "admin" },
+  "GET /api/admin/promotions": { handler: adminController.listPromotions, auth: true, access: "admin" },
+  "POST /api/admin/promotions": { handler: adminController.createPromotion, auth: true, access: "admin" },
 };
 
 const PARAM_ROUTES = [
@@ -67,6 +99,23 @@ const PARAM_ROUTES = [
     auth: true,
     access: "admin",
   },
+  ...[
+    ["POST", /^\/api\/admin\/users\/([^/]+)\/block$/, adminController.blockUser],
+    ["POST", /^\/api\/admin\/users\/([^/]+)\/unblock$/, adminController.unblockUser],
+    ["POST", /^\/api\/admin\/users\/([^/]+)\/free-uses$/, adminController.freeUses],
+    ["POST", /^\/api\/admin\/users\/([^/]+)\/premium$/, adminController.complimentary],
+    ["PUT", /^\/api\/admin\/plans\/([^/]+)$/, adminController.updatePlan],
+    ["PUT", /^\/api\/admin\/promotions\/([^/]+)$/, adminController.updatePromotion],
+    ["POST", /^\/api\/admin\/subscriptions\/([^/]+)\/cancel$/, adminController.cancelSubscription],
+    ["POST", /^\/api\/admin\/licenses\/([^/]+)\/revoke$/, adminController.revokeLicense],
+    ["POST", /^\/api\/admin\/licenses\/([^/]+)\/reset-devices$/, adminController.resetLicenseDevices],
+    ["POST", /^\/api\/admin\/users\/([^/]+)\/license$/, adminController.issueLicense],
+  ].map(([method, pattern, handler]) => ({ method, pattern, param: "id", handler, auth: true, access: "admin" })),
+  ...[
+    ["POST", /^\/api\/license\/devices\/([^/]+)\/deactivate$/, licenseController.deactivateDevice],
+    ["POST", /^\/api\/agent\/runs\/([^/]+)\/progress$/, agentController.progress],
+    ["POST", /^\/api\/agent\/runs\/([^/]+)\/finish$/, agentController.finish],
+  ].map(([method, pattern, handler]) => ({ method, pattern, param: "id", handler, auth: true, access: "approved" })),
 ];
 
 const findRoute = (method, pathname) => {
@@ -110,7 +159,7 @@ const allowedOrigins = new Set([
 const originAllowed = (origin) => !origin || allowedOrigins.has(String(origin).replace(/\/$/, "").toLowerCase());
 
 const CORS_PREFLIGHT_HEADERS = {
-  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
   "Access-Control-Max-Age": "600",
 };
@@ -161,7 +210,7 @@ const server = http.createServer(async (req, res) => {
   // Health check: answered before the host check because the platform's health checker
   // may address the instance by an internal name. It exposes no user data.
   if (HEALTH_PATHS.has(pathname) && (method === "GET" || method === "HEAD")) {
-    const { statusCode, body } = await healthService.report();
+    const { statusCode, body } = agentMode ? await agentRouter.health() : await healthService.report();
     if (method === "HEAD") {
       res.writeHead(statusCode, { "Cache-Control": "no-store" });
       res.end();
@@ -203,6 +252,15 @@ const server = http.createServer(async (req, res) => {
     const privateNetwork = String(req.headers["access-control-request-private-network"] || "").toLowerCase() === "true";
     res.writeHead(204, privateNetwork ? { ...CORS_PREFLIGHT_HEADERS, "Access-Control-Allow-Private-Network": "true" } : CORS_PREFLIGHT_HEADERS);
     res.end();
+    return;
+  }
+
+  if (agentMode) {
+    if (!originAllowed(req.headers.origin)) {
+      sendJson(res, 403, { success: false, message: "Requests from other websites are not allowed." });
+      return;
+    }
+    await agentRouter.handle(req, res, url);
     return;
   }
 
@@ -263,6 +321,10 @@ const prepareDatabase = async () => {
       await jobsService.recoverInterrupted().catch((error) => console.error(`Could not check for interrupted jobs: ${error.message}`));
       jobsService.startStaleSweep();
       healthService.markReady();
+      // Stripe: report setting problems and use STRIPE_PRICE_ID for the main plan.
+      const stripeCatalog = require("./services/stripe-catalog.service");
+      for (const problem of stripeCatalog.configProblems()) console.warn(`[${stamp()}] Stripe: ${problem}`);
+      stripeCatalog.syncConfiguredPrice().catch((error) => console.error(`[${stamp()}] Stripe: could not use STRIPE_PRICE_ID: ${error.message}`));
       console.log(`[${stamp()}] App database ${where} is ready — accepting API requests.`);
       return;
     } catch (error) {
@@ -280,7 +342,7 @@ const prepareDatabase = async () => {
 
 const start = () => {
   if (config.hostOverridden) console.warn(`HOST=${process.env.HOST} cannot receive traffic on Render — listening on 0.0.0.0 instead.`);
-  if (config.jwtSecretGenerated) {
+  if (config.jwtSecretGenerated && !agentMode) {
     console.warn("JWT_SECRET is not set — using a random one. Everyone is signed out whenever the server restarts. Set JWT_SECRET in the environment.");
   }
   // Open the port first so the platform sees the service straight away; /api/health reports 503 until the database is ready.
@@ -289,6 +351,10 @@ const start = () => {
     console.log(`Database Backup & Restore API is listening on http://${shownHost}:${config.port}`);
     if (config.publicHosts.length > 0) console.log(`Public host name(s): ${config.publicHosts.join(", ")}`);
     console.log(`User accounts are stored in "${config.database.database}". Restore TO is limited to localhost / 127.0.0.1.`);
+    if (agentMode) {
+      console.log(`Desktop agent mode: copies run on this computer; accounts, licenses and billing come from ${config.agent.remoteUrl}`);
+      return;
+    }
     void prepareDatabase().then(() => uptimeService.start());
   });
 };
@@ -298,7 +364,7 @@ const shutdown = async () => {
   shuttingDown = true;
   uptimeService.stop();
   setTimeout(() => process.exit(0), 5000).unref();
-  await jobsService.stopActive().catch(() => undefined);
+  await (agentMode ? agentRouter.stopActive() : jobsService.stopActive()).catch(() => undefined);
   server.close(() => pool.end().finally(() => process.exit(0)));
 };
 process.on("SIGINT", () => void shutdown());

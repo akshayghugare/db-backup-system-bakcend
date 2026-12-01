@@ -4,6 +4,7 @@ const config = require("../config");
 const { ALLOWED_RESTORE_HOSTS, RESTORE_ON_CLOUD_MESSAGE, RESTORE_TARGET_NOT_LOCAL_MESSAGE, localRestoreAvailable } = require("../local-guard");
 const backupService = require("../services/backup.service");
 const jobsService = require("../services/jobs.service");
+const { isConfigured: paymentsConfigured } = require("../services/stripe.client");
 const { validateBackupRestore, validateJobId, validateListTables, validateTestConnection } = require("../validation");
 const { readJsonBody, sendJson, wrap } = require("../http");
 
@@ -22,6 +23,8 @@ const getConfig = async (_req, res) => {
         remote: { available: true, message: null },
       },
       steps: jobsService.STEPS,
+      // Subscriptions: take payments here, or (desktop app) send people to the website to subscribe.
+      billing: { payments_enabled: paymentsConfigured(), external_url: config.billingUrl || null },
     },
   });
 };

@@ -5,6 +5,7 @@ const crypto = require("node:crypto");
 const { pool } = require("../db");
 const { AppError } = require("../errors");
 const backupService = require("./backup.service");
+const entitlementService = require("./entitlement.service");
 const historyService = require("./history.service");
 const { COPY_STEPS } = require("./postgres-copier");
 
@@ -193,6 +194,8 @@ const createJob = async (user, body) => {
       409
     );
   }
+  // Free-plan limits and Premium-only features (fails fast, before connecting to both databases).
+  await entitlementService.precheckRun(user, body);
   await backupService.assertRunnable(body);
   if (active || backupService.isRunning()) {
     throw new AppError("A backup & restore is already running. Wait for it to finish.", 409);
@@ -218,10 +221,12 @@ const createJob = async (user, body) => {
   });
   try {
     await client.query("BEGIN");
+    // Authoritative check under a per-user lock, in the same transaction that records the run.
+    const planTier = await entitlementService.reserveRun(client, user, body);
     await client.query(
-      `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-      [job.id, job.user_id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables, JSON.stringify(job.progress)]
+      `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress, plan_tier)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [job.id, job.user_id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables, JSON.stringify(job.progress), planTier]
     );
     await historyService.createEntry(client, { jobId: job.id, user, body });
     await client.query("COMMIT");
@@ -308,4 +313,4 @@ const stopActive = async () => {
   await historyService.markFinished(job);
 };
 
-module.exports = { STEPS, createJob, getActive, getJob, listJobs, recoverInterrupted, startStaleSweep, stopActive };
+module.exports = { STEPS, createJob, emptyProgress, getActive, getJob, listJobs, recoverInterrupted, serialize, startStaleSweep, stopActive };
