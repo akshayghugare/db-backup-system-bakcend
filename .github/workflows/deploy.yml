@@ -1,0 +1,122 @@
+# On every push to main:
+#   1. check  – install and run `npm run check` (a broken commit is never deployed)
+#   2. deploy – start the Render deploy (deploy hook), then wait until the new commit answers on /api/health
+#   3. desktop – ask the desktop repo to build and publish a new desktop release with this code
+#              (installed desktop apps then offer "Update Now")
+#
+# Settings (repo → Settings → Secrets and variables → Actions):
+#   secret   RENDER_DEPLOY_HOOK_URL  Render → backend service → Settings → Deploy Hook. Leave empty if Render
+#                                    auto-deploys on push by itself (then this workflow only waits for it).
+#   variable BACKEND_URL             e.g. https://db-backup-system-bakcend.onrender.com (to wait for the deploy)
+#   secret   DESKTOP_RELEASE_TOKEN   fine-grained token with "Contents: Read and write" on the desktop repo
+#   variable DESKTOP_REPO            optional, default <owner>/db-backup-system-desktop
+# Add "[skip deploy]" or "[skip release]" to a commit message to skip those steps.
+
+name: Deploy backend & release desktop app
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check
+
+  deploy:
+    name: Deploy to Render
+    needs: check
+    if: ${{ !contains(github.event.head_commit.message, '[skip deploy]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Start the deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL is not set — relying on Render's own auto-deploy."
+          else
+            curl -fsS -X POST "$HOOK" > /dev/null
+            echo "Render deploy started."
+          fi
+
+      - name: Wait until the new version is live
+        env:
+          URL: ${{ vars.BACKEND_URL }}
+        run: |
+          if [ -z "$URL" ]; then
+            echo "::warning::Variable BACKEND_URL is not set — not waiting for the deploy to finish."
+            exit 0
+          fi
+          want="${GITHUB_SHA:0:7}"
+          deadline=$(( $(date +%s) + 25 * 60 ))
+          unknown=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            body=$(curl -fsS --max-time 20 "${URL%/}/api/health" 2>/dev/null || true)
+            commit=$(echo "$body" | jq -r '.commit // empty' 2>/dev/null || true)
+            status=$(echo "$body" | jq -r '.status // empty' 2>/dev/null || true)
+            echo "live commit: ${commit:-?} status: ${status:-?} (waiting for $want)"
+            if [ "$commit" = "$want" ] && [ "$status" = "ok" ]; then
+              echo "::notice::Backend $want is live."
+              exit 0
+            fi
+            # Healthy but no commit reported (RENDER_GIT_COMMIT unavailable): cannot tell versions apart.
+            if [ -z "$commit" ] && [ "$status" = "ok" ]; then
+              unknown=$((unknown + 1))
+              if [ "$unknown" -ge 9 ]; then
+                echo "::warning::The backend does not report its commit, so the new deploy could not be confirmed. Continuing."
+                exit 0
+              fi
+            fi
+            sleep 20
+          done
+          echo "::error::The backend did not report commit $want within 25 minutes. Check the deploy on Render."
+          exit 1
+
+  desktop:
+    name: Release desktop app
+    needs: deploy
+    if: ${{ !contains(github.event.head_commit.message, '[skip release]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger the desktop release
+        env:
+          TOKEN: ${{ secrets.DESKTOP_RELEASE_TOKEN }}
+          DESKTOP_REPO: ${{ vars.DESKTOP_REPO || format('{0}/db-backup-system-desktop', github.repository_owner) }}
+          MESSAGES: ${{ toJSON(github.event.commits.*.message) }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::Secret DESKTOP_RELEASE_TOKEN is not set — the desktop app was not released."
+            exit 0
+          fi
+          messages=$(echo "${MESSAGES:-[]}" | jq -c 'if type == "array" and length > 0 then . else [] end' 2>/dev/null || echo '[]')
+          if [ "$messages" = "[]" ] && [ -n "$HEAD_MESSAGE" ]; then messages=$(jq -cn --arg m "$HEAD_MESSAGE" '[$m]'); fi
+          payload=$(jq -cn --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" --argjson messages "$messages" \
+            '{event_type: "source-updated", client_payload: {repo: $repo, sha: $sha, messages: $messages}}')
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$DESKTOP_REPO/dispatches" \
+            -d "$payload"
+          echo "::notice::Desktop release requested in $DESKTOP_REPO."
