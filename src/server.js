@@ -15,6 +15,7 @@ const subscriptionController = require("./controllers/subscription.controller");
 const billingController = require("./controllers/billing.controller");
 const licenseController = require("./controllers/license.controller");
 const agentController = require("./controllers/agent.controller");
+const connectionsController = require("./controllers/connections.controller");
 const authService = require("./services/auth.service");
 const healthService = require("./services/health.service");
 const jobsService = require("./services/jobs.service");
@@ -62,6 +63,9 @@ const ROUTES = {
   "GET /api/admin/licenses": { handler: adminController.listLicenses, auth: true, access: "admin" },
   "POST /api/auth/register": { handler: authController.register, auth: false },
   "POST /api/auth/login": { handler: authController.login, auth: false },
+  "POST /api/auth/google": { handler: authController.google, auth: false },
+  "POST /api/auth/google/desktop/complete": { handler: authController.googleDesktopComplete, auth: false },
+  "POST /api/auth/google/desktop/poll": { handler: authController.googleDesktopPoll, auth: false },
   "GET /api/auth/me": { handler: authController.me, auth: true },
   "POST /api/test-connection": { handler: backupController.testConnection, auth: true, access: "approved" },
   "POST /api/tables": { handler: backupController.listTables, auth: true, access: "approved" },
@@ -69,6 +73,8 @@ const ROUTES = {
   "GET /api/jobs": { handler: backupController.listJobs, auth: true, access: "approved" },
   "GET /api/jobs/active": { handler: backupController.getActiveJob, auth: true, access: "approved" },
   "GET /api/history": { handler: historyController.listHistory, auth: true, access: "approved" },
+  "GET /api/connections": { handler: connectionsController.list, auth: true, access: "approved" },
+  "POST /api/connections": { handler: connectionsController.save, auth: true, access: "approved" },
   "GET /api/admin/users": { handler: adminController.listUsers, auth: true, access: "admin" },
   "GET /api/admin/billing/overview": { handler: adminController.overview, auth: true, access: "admin" },
   "GET /api/admin/settings": { handler: adminController.getSettings, auth: true, access: "admin" },
@@ -115,6 +121,9 @@ const PARAM_ROUTES = [
     ["POST", /^\/api\/license\/devices\/([^/]+)\/deactivate$/, licenseController.deactivateDevice],
     ["POST", /^\/api\/agent\/runs\/([^/]+)\/progress$/, agentController.progress],
     ["POST", /^\/api\/agent\/runs\/([^/]+)\/finish$/, agentController.finish],
+    ["GET", /^\/api\/connections\/([^/]+)\/credentials$/, connectionsController.credentials],
+    ["PUT", /^\/api\/connections\/([^/]+)$/, connectionsController.rename],
+    ["DELETE", /^\/api\/connections\/([^/]+)$/, connectionsController.remove],
   ].map(([method, pattern, handler]) => ({ method, pattern, param: "id", handler, auth: true, access: "approved" })),
 ];
 
@@ -130,14 +139,16 @@ const findRoute = (method, pathname) => {
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
-    `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' http://localhost:${config.port} http://127.0.0.1:${config.port}${config.publicHosts
+    // Google Identity Services ("Continue with Google") needs its script, button frame, styles and endpoints.
+    `default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' https://accounts.google.com/gsi/style; img-src 'self' data:; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/ http://localhost:${config.port} http://127.0.0.1:${config.port}${config.publicHosts
       .map((name) => ` https://${name}`)
       .join("")}; ` +
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
-  "Referrer-Policy": "no-referrer",
-  "Cross-Origin-Opener-Policy": "same-origin",
+  // Google sign-in needs the page origin (not the path) and its popup must be able to answer this page.
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Cross-Origin-Opener-Policy": "same-origin-allow-popups",
   "Cross-Origin-Resource-Policy": "same-origin",
 };
 
@@ -159,7 +170,7 @@ const allowedOrigins = new Set([
 const originAllowed = (origin) => !origin || allowedOrigins.has(String(origin).replace(/\/$/, "").toLowerCase());
 
 const CORS_PREFLIGHT_HEADERS = {
-  "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
   "Access-Control-Max-Age": "600",
 };

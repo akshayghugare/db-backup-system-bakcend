@@ -74,6 +74,11 @@ const localConfig = async (_req, res) => {
       restore_targets: { local: { available: localRestoreAvailable(), message: null }, remote: { available: true, message: null } },
       steps: STEPS,
       billing: billingInfo(remote.data?.billing),
+      // Google does not allow its sign-in inside an app window: the app opens this website page in the browser instead.
+      google: {
+        ...(remote.data?.google || { enabled: false, client_id: null }),
+        desktop_signin_url: config.billingUrl ? `${config.billingUrl}/auth/google/desktop` : null,
+      },
       desktop_agent: true,
       server_url: config.agent.remoteUrl,
       server_reachable: server.reachable,

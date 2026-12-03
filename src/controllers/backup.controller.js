@@ -25,6 +25,8 @@ const getConfig = async (_req, res) => {
       steps: jobsService.STEPS,
       // Subscriptions: take payments here, or (desktop app) send people to the website to subscribe.
       billing: { payments_enabled: paymentsConfigured(), external_url: config.billingUrl || null },
+      // "Continue with Google": the client ID is public (it is in every Google button); empty = Google sign-in off.
+      google: { enabled: config.google.clientIds.length > 0, client_id: config.google.clientIds[0] || null },
     },
   });
 };

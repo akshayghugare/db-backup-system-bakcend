@@ -97,6 +97,18 @@ const config = {
   billingUrl: (process.env.BILLING_URL || "").trim().replace(/\/+$/, ""),
   // Encrypts stored license keys so their owner can view them again. Falls back to JWT_SECRET.
   licenseSecret: (process.env.LICENSE_SECRET || process.env.JWT_SECRET || "").trim() || null,
+  // Encrypts the passwords of saved database connections. Falls back to LICENSE_SECRET, then JWT_SECRET.
+  // Changing it makes existing saved passwords unreadable (the connections stay; the password must be typed again).
+  credentialsSecret: (process.env.CREDENTIALS_SECRET || process.env.LICENSE_SECRET || process.env.JWT_SECRET || "").trim() || null,
+  // "Continue with Google": the OAuth 2.0 Web client ID from Google Cloud Console (…apps.googleusercontent.com).
+  // Public value — the page reads it from /api/config, so the frontend needs no setting of its own. Several IDs may be
+  // given, comma-separated (all are accepted as the token audience; the first is used for the button).
+  google: {
+    clientIds: (process.env.GOOGLE_CLIENT_ID || "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean),
+  },
   // Desktop app only: the local agent runs copies on this computer and sends everything else to the website API.
   agent: {
     remoteUrl: (process.env.AGENT_REMOTE_URL || "").trim().replace(/\/+$/, ""),

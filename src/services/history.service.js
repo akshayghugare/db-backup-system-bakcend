@@ -147,11 +147,15 @@ const toEntry = (row) => ({
   duration_ms: row.duration_ms === null ? null : Number(row.duration_ms),
 });
 
-const list = async ({ userId, scope, status, search, limit, offset }) => {
+/**
+ * filterUserId: only this user's runs (always set for regular users — see history.controller.js); null = everyone (admins).
+ * includeUserSearch: the search also matches who ran it (admins only; a user only sees their own runs anyway).
+ */
+const list = async ({ filterUserId, status, search, limit, offset, includeUserSearch = false }) => {
   const conditions = [];
   const values = [];
-  if (scope === "mine") {
-    values.push(userId);
+  if (filterUserId) {
+    values.push(filterUserId);
     conditions.push(`user_id = $${values.length}`);
   }
   if (status) {
@@ -160,9 +164,10 @@ const list = async ({ userId, scope, status, search, limit, offset }) => {
   }
   if (search) {
     values.push(`%${search.replace(/[\\%_]/g, (char) => `\\${char}`)}%`);
-    conditions.push(
-      `(source_database ILIKE $${values.length} OR destination_database ILIKE $${values.length} OR source_host ILIKE $${values.length} OR user_email ILIKE $${values.length})`
-    );
+    const n = values.length;
+    const columns = ["source_database", "destination_database", "source_host", "destination_host"];
+    if (includeUserSearch) columns.push("user_email", "user_name");
+    conditions.push(`(${columns.map((column) => `${column} ILIKE $${n}`).join(" OR ")})`);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
   const total = await pool.query(`SELECT count(*)::int AS count FROM backup_restore_history ${where}`, values);
@@ -174,4 +179,22 @@ const list = async ({ userId, scope, status, search, limit, offset }) => {
   return { total: total.rows[0].count, limit, offset, items: rows.map(toEntry) };
 };
 
-module.exports = { createEntry, list, markFinished, markInterrupted, markStarted };
+/** Admins only: everyone who has run an operation, with their run count (for the "Run by" filter). */
+const listRunUsers = async () => {
+  const { rows } = await pool.query(
+    `SELECT h.user_id AS id,
+            COALESCE(u.name, max(h.user_name)) AS name,
+            COALESCE(u.email, max(h.user_email)) AS email,
+            count(*)::int AS runs,
+            max(h.created_at) AS last_run_at
+       FROM backup_restore_history h
+       LEFT JOIN users u ON u.id = h.user_id
+      WHERE h.user_id IS NOT NULL
+      GROUP BY h.user_id, u.name, u.email
+      ORDER BY max(h.created_at) DESC
+      LIMIT 500`
+  );
+  return rows;
+};
+
+module.exports = { createEntry, list, listRunUsers, markFinished, markInterrupted, markStarted };

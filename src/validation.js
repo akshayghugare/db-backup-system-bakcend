@@ -127,6 +127,22 @@ const validateListTables = (body) => {
   return { credentials: validateCredentials(body.credentials, "from") };
 };
 
+/** POST /api/connections: { credentials, side?: "from" | "to", label?, save_password? } */
+const validateSaveConnection = (body) => {
+  if (!isPlainObject(body)) throw new AppError("The request body must be a JSON object", 422);
+  const side = body.side === undefined || body.side === null ? null : body.side;
+  if (side !== null && side !== "from" && side !== "to") throw new AppError('side must be "from" or "to"', 422);
+  if (body.save_password !== undefined && typeof body.save_password !== "boolean") {
+    throw new AppError("save_password must be true or false", 422);
+  }
+  return {
+    credentials: validateCredentials(body.credentials, side ?? "from"),
+    side,
+    label: body.label,
+    savePassword: body.save_password !== false,
+  };
+};
+
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const validateJobId = (value) => {
@@ -173,5 +189,6 @@ module.exports = {
   validateListTables,
   validateLogin,
   validateRegister,
+  validateSaveConnection,
   validateTestConnection,
 };
