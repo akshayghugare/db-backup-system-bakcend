@@ -491,8 +491,10 @@ class PostgresCopier {
       onTable = () => {},
       onBytes = () => {},
       releaseSource = async () => {},
+      signal = null,
     } = {}
   ) {
+    this.signal = signal;
     this.source = source;
     this.destination = destination;
     this.onStep = onStep;
@@ -580,6 +582,7 @@ class PostgresCopier {
             copiedTables.push({ table: label, rows: 0, skipped: true });
             continue;
           }
+          this.checkCancelled();
           this.onTable({ table: label, index: done, total: toCopy.length, estimated_rows: Number(table.estimated_rows || 0) });
           const rows = await this.copyTable(table);
           done += 1;
@@ -639,7 +642,16 @@ class PostgresCopier {
     return { summary, tables: copiedTables, steps: this.steps };
   }
 
+  checkCancelled() {
+    if (this.signal?.aborted) {
+      const error = new Error("Cancelled");
+      error.cancelled = true;
+      throw error;
+    }
+  }
+
   async step(name, work) {
+    this.checkCancelled();
     this.currentStep = name;
     this.currentObject = null;
     this.onStep(name);
@@ -707,7 +719,8 @@ class PostgresCopier {
         callback(null, chunk);
       },
     });
-    await pipeline(reader, counter, writer);
+    // Cancelling destroys the streams (the destination transaction is then rolled back).
+    await pipeline(reader, counter, writer, ...(this.signal ? [{ signal: this.signal }] : []));
     return writer.rowCount;
   }
 

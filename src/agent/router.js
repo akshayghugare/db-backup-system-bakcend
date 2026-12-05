@@ -15,6 +15,7 @@ const backupController = require("../controllers/backup.controller");
 const { AppError } = require("../errors");
 const { readJsonBody, sendError, sendJson } = require("../http");
 const { ALLOWED_RESTORE_HOSTS, RESTORE_TARGET_NOT_LOCAL_MESSAGE, localRestoreAvailable } = require("../local-guard");
+const engines = require("../engines");
 const authService = require("../services/auth.service");
 const { STEPS } = require("../services/jobs.service");
 const { validateBackupRestore, validateJobId } = require("../validation");
@@ -73,6 +74,8 @@ const localConfig = async (_req, res) => {
       restore_unavailable_message: null,
       restore_targets: { local: { available: localRestoreAvailable(), message: null }, remote: { available: true, message: null } },
       steps: STEPS,
+      // What this computer can run (including SQLite files, which only the desktop app opens).
+      engines: engines.catalog(),
       billing: billingInfo(remote.data?.billing),
       // Google does not allow its sign-in inside an app window: the app opens this website page in the browser instead.
       google: {
@@ -96,6 +99,7 @@ const LOCAL_ROUTES = {
   "GET /api/config": localConfig,
   "POST /api/test-connection": withUser(backupController.testConnection),
   "POST /api/tables": withUser(backupController.listTables),
+  "POST /api/databases": withUser(backupController.listDatabases),
   "POST /api/jobs": withUser(async (req, res) => {
     const body = validateBackupRestore(await readJsonBody(req));
     const job = await agentJobs.createJob(req.user, body, req.headers.authorization);
@@ -105,6 +109,7 @@ const LOCAL_ROUTES = {
 };
 
 const JOB_PATH = /^\/api\/jobs\/([^/]+)$/;
+const CANCEL_PATH = /^\/api\/jobs\/([^/]+)\/cancel$/;
 
 const handle = async (req, res, url) => {
   try {
@@ -112,6 +117,16 @@ const handle = async (req, res, url) => {
     if (local) {
       await local(req, res);
       return;
+    }
+    const cancelMatch = req.method === "POST" && CANCEL_PATH.exec(url.pathname);
+    if (cancelMatch) {
+      // Runs execute on this computer, so they are cancelled here (runs that were never local: the website answers).
+      const user = await approvedUser(req);
+      const job = agentJobs.cancelJob(user, validateJobId(cancelMatch[1]));
+      if (job) {
+        sendJson(res, 202, { success: true, message: "Cancelling", data: job });
+        return;
+      }
     }
     const jobMatch = req.method === "GET" && JOB_PATH.exec(url.pathname);
     if (jobMatch) {

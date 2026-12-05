@@ -1,6 +1,29 @@
 # db-backup-system-bakcend
 
-Backend API for the Database Backup & Restore tool (auth + PostgreSQL copy). Node.js ≥ 22.9, no framework.
+Backend API for the Database Backup & Restore tool (auth + database copy). Node.js ≥ 22.9, no framework.
+
+## Supported databases
+
+Every engine is an adapter in `src/engines/` with the same interface (`test`, `listDatabases`, `listTables`, `run`) and
+uses a pure-JavaScript driver, so nothing (pg_dump, mysqldump, Oracle Client …) has to be installed — on Render or in
+the desktop app.
+
+| Engine | Driver | If a run fails or is cancelled |
+| --- | --- | --- |
+| PostgreSQL | pg | one transaction — rolled back |
+| SQL Server (2016+) | mssql | one transaction — rolled back |
+| SQLite (desktop app only) | node:sqlite | written to a temp file, swapped in at the end |
+| MySQL / MariaDB | mysql2 | copied into temporary tables, swapped in at the end |
+| MongoDB | mongodb | copied into temporary collections, swapped in at the end |
+| Oracle (schema copy) | oracledb (Thin) | DDL commits — may be partly restored, run again with Overwrite |
+| CockroachDB | pg | DDL commits — may be partly restored, run again with Overwrite |
+| Redis | @redis/client | may be partly restored, run again with Overwrite |
+
+Requests carry `DB_ENGINE` (default `postgres`, so older clients keep working) and engine options: `DB_FILE`
+(SQLite), `DB_AUTH_SOURCE` / `DB_SRV` / `DB_REPLICA_SET` (MongoDB), `DB_INSTANCE` (SQL Server), `DB_SERVICE` (Oracle).
+`POST /api/databases` lists the databases (Oracle: schemas, Redis: numbered databases) on a server;
+`POST /api/jobs/:id/cancel` cancels a running copy. SQLite files can only be used where `ALLOW_SQLITE_FILES=true`
+(always in the desktop app).
 
 ## Run locally
 

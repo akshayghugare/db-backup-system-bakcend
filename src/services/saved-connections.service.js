@@ -17,6 +17,7 @@ const crypto = require("node:crypto");
 
 const config = require("../config");
 const { pool } = require("../db");
+const { ENGINE_SPECS } = require("../engines/specs");
 const { AppError } = require("../errors");
 
 const MAX_PER_USER = 50;
@@ -70,11 +71,44 @@ const cleanLabel = (value, fallback) => {
   return label;
 };
 
-const defaultLabel = (credentials) => `${credentials.DB_NAME} @ ${credentials.DB_HOST}`;
+const defaultLabel = (credentials) =>
+  credentials.DB_ENGINE === "sqlite"
+    ? `${credentials.DB_NAME} (SQLite file)`
+    : credentials.DB_ENGINE === "redis"
+      ? `Redis db ${credentials.DB_NAME} @ ${credentials.DB_HOST}`
+      : `${credentials.DB_NAME} @ ${credentials.DB_HOST}`;
+
+/** The engine's extra, non-secret settings (Oracle service, MongoDB auth database, SQLite file…), stored as JSON. */
+const optionsOf = (credentials) => {
+  const options = {};
+  for (const key of ENGINE_SPECS[credentials.DB_ENGINE || "postgres"].options) {
+    if (credentials[key] !== undefined && credentials[key] !== "" && credentials[key] !== false) options[key] = credentials[key];
+  }
+  return options;
+};
+
+/** What makes two saved connections "the same" (then saving again updates the existing one). */
+const targetKey = (credentials) => {
+  const engine = credentials.DB_ENGINE || "postgres";
+  const extra =
+    engine === "sqlite"
+      ? String(credentials.DB_FILE).replace(/\\/g, "/").toLowerCase()
+      : engine === "mongodb"
+        ? `${credentials.DB_SRV ? "srv" : ""}:${credentials.DB_AUTH_SOURCE || ""}:${credentials.DB_REPLICA_SET || ""}`
+        : engine === "mssql"
+          ? credentials.DB_INSTANCE || ""
+          : engine === "oracle"
+            ? credentials.DB_SERVICE || ""
+            : "";
+  return [engine, credentials.DB_HOST.toLowerCase(), credentials.DB_PORT, credentials.DB_NAME, credentials.DB_USER, extra].join("|");
+};
 
 /** Public shape — never includes the password. */
 const toEntry = (row) => ({
   id: row.id,
+  engine: row.engine || "postgres",
+  engine_label: ENGINE_SPECS[row.engine || "postgres"]?.label ?? row.engine,
+  options: row.options || {},
   label: row.label,
   host: row.host,
   port: row.port,
@@ -89,7 +123,7 @@ const toEntry = (row) => ({
   updated_at: row.updated_at,
 });
 
-const SELECT_COLUMNS = `id, label, host, port, database_name, db_user, ssl, password_encrypted, last_side, use_count, last_used_at, created_at, updated_at`;
+const SELECT_COLUMNS = `id, engine, options, label, host, port, database_name, db_user, ssl, password_encrypted, last_side, use_count, last_used_at, created_at, updated_at`;
 
 const list = async (userId) => {
   const { rows } = await pool.query(
@@ -106,11 +140,10 @@ const list = async (userId) => {
 const save = async (userId, { credentials, label, side, savePassword = true }) => {
   if (!cipherKey()) throw notConfigured();
   const host = credentials.DB_HOST.toLowerCase();
-  const values = { ...credentials, DB_HOST: host };
-  const existing = await pool.query(
-    `SELECT id FROM saved_connections WHERE user_id = $1 AND host = $2 AND port = $3 AND database_name = $4 AND db_user = $5`,
-    [userId, host, values.DB_PORT, values.DB_NAME, values.DB_USER]
-  );
+  const values = { ...credentials, DB_ENGINE: credentials.DB_ENGINE || "postgres", DB_HOST: host };
+  const key = targetKey(values);
+  const options = JSON.stringify(optionsOf(values));
+  const existing = await pool.query(`SELECT id FROM saved_connections WHERE user_id = $1 AND target_key = $2`, [userId, key]);
   const id = existing.rows[0]?.id ?? crypto.randomUUID();
   const passwordEncrypted = savePassword && values.DB_PASSWORD ? encrypt(values.DB_PASSWORD, id, userId) : null;
 
@@ -121,12 +154,13 @@ const save = async (userId, { credentials, label, side, savePassword = true }) =
               password_encrypted = $4,
               label = COALESCE($5, label),
               last_side = COALESCE($6, last_side),
+              options = $7,
               use_count = use_count + 1,
               last_used_at = now(),
               updated_at = now()
         WHERE id = $1 AND user_id = $2
         RETURNING ${SELECT_COLUMNS}`,
-      [id, userId, values.DB_SSL, passwordEncrypted, label === undefined ? null : cleanLabel(label, defaultLabel(values)), side ?? null]
+      [id, userId, values.DB_SSL, passwordEncrypted, label === undefined ? null : cleanLabel(label, defaultLabel(values)), side ?? null, options]
     );
     return { entry: toEntry(rows[0]), created: false };
   }
@@ -143,10 +177,12 @@ const save = async (userId, { credentials, label, side, savePassword = true }) =
   }
   try {
     const { rows } = await pool.query(
-      `INSERT INTO saved_connections (id, user_id, label, host, port, database_name, db_user, ssl, password_encrypted, last_side, use_count, last_used_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, now())
+      `INSERT INTO saved_connections (id, user_id, label, host, port, database_name, db_user, ssl, password_encrypted, last_side, use_count, last_used_at,
+                                     engine, options, target_key)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1, now(), $11, $12, $13)
        RETURNING ${SELECT_COLUMNS}`,
-      [id, userId, cleanLabel(label, defaultLabel(values)), host, values.DB_PORT, values.DB_NAME, values.DB_USER, values.DB_SSL, passwordEncrypted, side ?? null]
+      [id, userId, cleanLabel(label, defaultLabel(values)), host, values.DB_PORT, values.DB_NAME, values.DB_USER, values.DB_SSL, passwordEncrypted, side ?? null,
+        values.DB_ENGINE, options, key]
     );
     return { entry: toEntry(rows[0]), created: true };
   } catch (error) {
@@ -171,6 +207,8 @@ const reveal = async (userId, id) => {
     id: row.id,
     label: row.label,
     credentials: {
+      DB_ENGINE: row.engine || "postgres",
+      ...(row.options || {}),
       DB_HOST: row.host,
       DB_PORT: row.port,
       DB_USER: row.db_user,
@@ -192,9 +230,33 @@ const rename = async (userId, id, label) => {
   return toEntry(rows[0]);
 };
 
+/**
+ * Edits a saved connection in place: new details (and password — an empty password keeps the saved one unless
+ * keep_password is false) and/or a new label. Refused if the new details match another saved connection.
+ */
+const update = async (userId, id, { credentials, label, keepPassword = true }) => {
+  const row = await findOwned(userId, id);
+  const values = { ...credentials, DB_ENGINE: credentials.DB_ENGINE || "postgres", DB_HOST: credentials.DB_HOST.toLowerCase() };
+  const key = targetKey(values);
+  const clash = await pool.query(`SELECT id FROM saved_connections WHERE user_id = $1 AND target_key = $2 AND id <> $3`, [userId, key, id]);
+  if (clash.rows[0]) throw new AppError("Another saved connection already has exactly these details.", 409);
+  if (!cipherKey()) throw notConfigured();
+  const password = values.DB_PASSWORD ? encrypt(values.DB_PASSWORD, id, userId) : keepPassword ? row.password_encrypted : null;
+  const { rows } = await pool.query(
+    `UPDATE saved_connections
+        SET engine = $3, host = $4, port = $5, database_name = $6, db_user = $7, ssl = $8, password_encrypted = $9,
+            options = $10, target_key = $11, label = $12, updated_at = now()
+      WHERE id = $1 AND user_id = $2
+      RETURNING ${SELECT_COLUMNS}`,
+    [id, userId, values.DB_ENGINE, values.DB_HOST, values.DB_PORT, values.DB_NAME, values.DB_USER, values.DB_SSL, password,
+      JSON.stringify(optionsOf(values)), key, label === undefined ? row.label : cleanLabel(label, defaultLabel(values))]
+  );
+  return toEntry(rows[0]);
+};
+
 const remove = async (userId, id) => {
   const { rowCount } = await pool.query(`DELETE FROM saved_connections WHERE id = $1 AND user_id = $2`, [id, userId]);
   if (rowCount === 0) throw new AppError("Saved connection not found", 404);
 };
 
-module.exports = { MAX_PER_USER, list, remove, rename, reveal, save };
+module.exports = { MAX_PER_USER, list, remove, rename, reveal, save, update };

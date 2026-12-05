@@ -41,6 +41,7 @@ const createRun = async (user, rawBody, device) => {
 
   const job = {
     id: crypto.randomUUID(),
+    engine: body.from.DB_ENGINE || "postgres",
     user_id: user.id,
     status: "PENDING",
     mode: body.mode,
@@ -48,7 +49,7 @@ const createRun = async (user, rawBody, device) => {
     destination_database: body.to.DB_NAME,
     overwrite: body.overwrite_destination,
     selected_tables: body.mode === "SELECTED" ? body.selected_tables.length : 0,
-    progress: emptyProgress(),
+    progress: emptyProgress(body.from.DB_ENGINE),
     created_at: new Date().toISOString(),
   };
   const client = await pool.connect();
@@ -57,10 +58,10 @@ const createRun = async (user, rawBody, device) => {
     job.plan_tier = await entitlementService.reserveRun(client, user, body, device);
     await client.query(
       `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress,
-                                plan_tier, executor, device_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'desktop', $11)`,
+                                plan_tier, executor, device_id, engine)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'desktop', $11, $12)`,
       [job.id, user.id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables,
-        JSON.stringify(job.progress), job.plan_tier, device.id]
+        JSON.stringify(job.progress), job.plan_tier, device.id, job.engine]
     );
     await historyService.createEntry(client, { jobId: job.id, user, body });
     await client.query("COMMIT");

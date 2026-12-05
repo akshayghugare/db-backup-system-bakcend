@@ -3,13 +3,16 @@
 const crypto = require("node:crypto");
 
 const { pool } = require("../db");
+const engines = require("../engines");
+const { ENGINE_SPECS } = require("../engines/specs");
 const { AppError } = require("../errors");
 const backupService = require("./backup.service");
 const entitlementService = require("./entitlement.service");
 const historyService = require("./history.service");
-const { COPY_STEPS } = require("./postgres-copier");
 
-const STEPS = ["Connecting and checking both databases", ...COPY_STEPS, "Committing"];
+// PostgreSQL's steps (GET /api/config "steps", for older frontends). A job's own steps depend on its engine.
+const STEPS = engines.stepsFor("postgres");
+const CLEARING_STEP = "Clearing the destination database";
 const STATUS_LABELS = {
   PENDING: "Processing",
   IN_PROGRESS: "In Progress",
@@ -29,10 +32,10 @@ const log = (message) => console.log(`[${new Date().toISOString()}] ${message}`)
 
 let active = null;
 
-const emptyProgress = () => ({
+const emptyProgress = (engine = "postgres") => ({
   current_step: null,
   step_index: -1,
-  steps_total: STEPS.length,
+  steps_total: engines.stepsFor(engine).length,
   message: "Waiting to start",
   current_table: null,
   current_table_estimated_rows: 0,
@@ -47,8 +50,18 @@ const emptyProgress = () => ({
 const serialize = (job) => {
   const finished = job.finished_at ? new Date(job.finished_at).getTime() : null;
   const started = job.started_at ? new Date(job.started_at).getTime() : null;
+  const engine = job.engine || "postgres";
+  const active = job.status === "PENDING" || job.status === "IN_PROGRESS";
   return {
     id: job.id,
+    engine,
+    engine_label: ENGINE_SPECS[engine]?.label ?? engine,
+    data_step: engines.dataStepFor(engine),
+    // What a failed or cancelled run leaves in Restore TO: "transaction" | "staged" | "none" (see engines/specs.js).
+    safety: ENGINE_SPECS[engine]?.safety ?? "transaction",
+    // Running on this backend (so it can be cancelled here) and not already being cancelled.
+    cancellable: active && Boolean(job.abort) && !job.abort.signal.aborted,
+    cancel_requested: Boolean(job.abort?.signal.aborted),
     status: job.status,
     status_label: STATUS_LABELS[job.status] ?? job.status,
     mode: job.mode,
@@ -65,7 +78,7 @@ const serialize = (job) => {
     finished_at: job.finished_at ?? null,
     updated_at: job.updated_at ?? null,
     duration_ms: started ? (finished ?? Date.now()) - started : 0,
-    steps: STEPS.filter((step) => job.overwrite || step !== "Clearing the destination database"),
+    steps: engines.stepsFor(engine).filter((step) => job.overwrite || step !== CLEARING_STEP),
   };
 };
 
@@ -125,6 +138,7 @@ const persistNow = async (job) => {
 
 const execute = async (job, body, user) => {
   const progress = job.progress;
+  const steps = engines.stepsFor(job.engine);
   const heartbeat = setInterval(() => void persist(job), HEARTBEAT_MS);
   heartbeat.unref?.();
   try {
@@ -136,9 +150,10 @@ const execute = async (job, body, user) => {
 
     const result = await backupService.backupAndRestore(body, {
       actor: user.email,
+      signal: job.abort.signal,
       onStep: (step) => {
         progress.current_step = step;
-        progress.step_index = STEPS.indexOf(step);
+        progress.step_index = steps.indexOf(step);
         progress.message = step;
         void persistNow(job);
       },
@@ -166,7 +181,7 @@ const execute = async (job, body, user) => {
 
     job.status = "COMPLETED";
     job.result = result;
-    progress.rows_copied = result.copied.rows;
+    progress.rows_copied = result.copied.rows ?? 0;
     progress.current_table = null;
     progress.message = result.message;
   } catch (error) {
@@ -203,6 +218,8 @@ const createJob = async (user, body) => {
 
   const job = {
     id: crypto.randomUUID(),
+    engine: body.from.DB_ENGINE || "postgres",
+    abort: new AbortController(),
     user_id: user.id,
     user_email: user.email,
     status: "PENDING",
@@ -211,7 +228,7 @@ const createJob = async (user, body) => {
     destination_database: body.to.DB_NAME,
     overwrite: body.overwrite_destination,
     selected_tables: body.mode === "SELECTED" ? body.selected_tables.length : 0,
-    progress: emptyProgress(),
+    progress: emptyProgress(body.from.DB_ENGINE),
     created_at: new Date().toISOString(),
   };
   active = job;
@@ -224,9 +241,9 @@ const createJob = async (user, body) => {
     // Authoritative check under a per-user lock, in the same transaction that records the run.
     const planTier = await entitlementService.reserveRun(client, user, body);
     await client.query(
-      `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress, plan_tier)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-      [job.id, job.user_id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables, JSON.stringify(job.progress), planTier]
+      `INSERT INTO backup_jobs (id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables, progress, plan_tier, engine)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [job.id, job.user_id, job.status, job.mode, job.source_database, job.destination_database, job.overwrite, job.selected_tables, JSON.stringify(job.progress), planTier, job.engine]
     );
     await historyService.createEntry(client, { jobId: job.id, user, body });
     await client.query("COMMIT");
@@ -245,7 +262,7 @@ const createJob = async (user, body) => {
   return serialize(job);
 };
 
-const fromRow = (row) => ({ ...row, progress: row.progress ?? emptyProgress() });
+const fromRow = (row) => ({ ...row, progress: row.progress ?? emptyProgress(row.engine) });
 
 const getJob = async (user, id) => {
   if (active && active.id === id && active.user_id === user.id) return serialize(active);
@@ -256,7 +273,7 @@ const getJob = async (user, id) => {
 
 const listJobs = async (user, limit = 20) => {
   const { rows } = await pool.query(
-    `SELECT id, user_id, status, mode, source_database, destination_database, overwrite, selected_tables,
+    `SELECT id, user_id, engine, status, mode, source_database, destination_database, overwrite, selected_tables,
             progress, error_message, error_status, created_at, started_at, finished_at, updated_at,
             CASE WHEN result IS NULL THEN NULL
                  ELSE jsonb_build_object('message', result->'message', 'copied', result->'copied', 'duration_ms', result->'duration_ms') END AS result
@@ -264,6 +281,30 @@ const listJobs = async (user, limit = 20) => {
     [user.id, limit]
   );
   return rows.map((row) => (active && active.id === row.id ? serialize(active) : serialize(fromRow(row))));
+};
+
+/**
+ * Cancels the user's running job: the engine stops at the next safe point and rolls back / removes its temporary copy
+ * (what that means for Restore TO depends on the engine — the final message says it). The job ends as Failed ("Cancelled").
+ */
+const cancelJob = async (user, id) => {
+  if (!active || active.id !== id || active.user_id !== user.id) {
+    const { rows } = await pool.query(`SELECT status FROM backup_jobs WHERE id = $1 AND user_id = $2`, [id, user.id]);
+    if (!rows[0]) throw new AppError("Job not found", 404);
+    throw new AppError(
+      rows[0].status === "PENDING" || rows[0].status === "IN_PROGRESS"
+        ? "This run is not running on this server, so it cannot be cancelled here."
+        : "This run has already finished.",
+      409
+    );
+  }
+  if (!active.abort.signal.aborted) {
+    log(`Job ${id} cancelled by ${user.email}`);
+    active.abort.abort();
+    active.progress.message = "Cancelling — stopping safely…";
+    persistSoon(active);
+  }
+  return serialize(active);
 };
 
 const getActive = (user) => {
@@ -313,4 +354,4 @@ const stopActive = async () => {
   await historyService.markFinished(job);
 };
 
-module.exports = { STEPS, createJob, emptyProgress, getActive, getJob, listJobs, recoverInterrupted, serialize, startStaleSweep, stopActive };
+module.exports = { STEPS, cancelJob, createJob, emptyProgress, getActive, getJob, listJobs, recoverInterrupted, serialize, startStaleSweep, stopActive };

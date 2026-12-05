@@ -3,6 +3,7 @@
 const crypto = require("node:crypto");
 
 const { pool } = require("../db");
+const { ENGINE_SPECS } = require("../engines/specs");
 
 const STATUS_LABELS = {
   PENDING: "Processing",
@@ -26,8 +27,8 @@ const createEntry = async (client, { jobId, user, body }) => {
     `INSERT INTO backup_restore_history (
        id, job_id, user_id, user_name, user_email, status, mode, overwrite,
        source_host, source_port, source_database, source_ssl,
-       destination_host, destination_port, destination_database, selected_tables
-     ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+       destination_host, destination_port, destination_database, selected_tables, engine
+     ) VALUES ($1, $2, $3, $4, $5, 'PENDING', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
     [
       crypto.randomUUID(),
       jobId,
@@ -44,6 +45,7 @@ const createEntry = async (client, { jobId, user, body }) => {
       body.to.DB_PORT,
       body.to.DB_NAME,
       JSON.stringify(body.mode === "SELECTED" ? body.selected_tables.map((table) => `${table.schema}.${table.name}`) : []),
+      body.from.DB_ENGINE || "postgres",
     ]
   );
 };
@@ -115,6 +117,8 @@ const toEntry = (row) => ({
   job_id: row.job_id,
   status: row.status,
   status_label: STATUS_LABELS[row.status] ?? row.status,
+  engine: row.engine || "postgres",
+  engine_label: ENGINE_SPECS[row.engine || "postgres"]?.label ?? row.engine,
   mode: row.mode,
   overwrite: row.overwrite,
   run_by: { id: row.user_id, name: row.user_name, email: row.user_email },
@@ -151,9 +155,13 @@ const toEntry = (row) => ({
  * filterUserId: only this user's runs (always set for regular users — see history.controller.js); null = everyone (admins).
  * includeUserSearch: the search also matches who ran it (admins only; a user only sees their own runs anyway).
  */
-const list = async ({ filterUserId, status, search, limit, offset, includeUserSearch = false }) => {
+const list = async ({ filterUserId, status, engine, search, limit, offset, includeUserSearch = false }) => {
   const conditions = [];
   const values = [];
+  if (engine) {
+    values.push(engine);
+    conditions.push(`engine = $${values.length}`);
+  }
   if (filterUserId) {
     values.push(filterUserId);
     conditions.push(`user_id = $${values.length}`);

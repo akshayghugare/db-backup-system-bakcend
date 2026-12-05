@@ -7,9 +7,10 @@
  * reported at the end. Database passwords are used only here and never sent anywhere.
  */
 
+const engines = require("../engines");
 const { AppError } = require("../errors");
 const backupService = require("../services/backup.service");
-const { STEPS, emptyProgress, serialize } = require("../services/jobs.service");
+const { emptyProgress, serialize } = require("../services/jobs.service");
 const { remoteJson } = require("./remote");
 
 const REPORT_INTERVAL_MS = 2_000;
@@ -69,6 +70,7 @@ const reportFinish = async (job) => {
 
 const execute = async (job, body, user) => {
   const progress = job.progress;
+  const steps = engines.stepsFor(job.engine);
   const heartbeat = setInterval(() => void report(job), HEARTBEAT_MS);
   heartbeat.unref?.();
   try {
@@ -79,9 +81,10 @@ const execute = async (job, body, user) => {
 
     const result = await backupService.backupAndRestore(body, {
       actor: user.email,
+      signal: job.abort.signal,
       onStep: (step) => {
         progress.current_step = step;
-        progress.step_index = STEPS.indexOf(step);
+        progress.step_index = steps.indexOf(step);
         progress.message = step;
         reportSoon(job);
       },
@@ -108,7 +111,7 @@ const execute = async (job, body, user) => {
     });
     job.status = "COMPLETED";
     job.result = result;
-    progress.rows_copied = result.copied.rows;
+    progress.rows_copied = result.copied.rows ?? 0;
     progress.current_table = null;
     progress.message = result.message;
   } catch (error) {
@@ -141,6 +144,8 @@ const createJob = async (user, body, token) => {
 
   const job = {
     id: approved.id,
+    engine: body.from.DB_ENGINE || "postgres",
+    abort: new AbortController(),
     user_id: user.id,
     user_email: user.email,
     status: "PENDING",
@@ -149,7 +154,7 @@ const createJob = async (user, body, token) => {
     destination_database: body.to.DB_NAME,
     overwrite: body.overwrite_destination,
     selected_tables: body.mode === "SELECTED" ? body.selected_tables.length : 0,
-    progress: emptyProgress(),
+    progress: emptyProgress(body.from.DB_ENGINE),
     created_at: new Date().toISOString(),
     token,
   };
@@ -167,6 +172,20 @@ const findJob = (user, id) => {
   return job && job.user_id === user.id ? serialize(job) : null;
 };
 
+/** Cancels the user's run on this computer (see jobs.service cancelJob). */
+const cancelJob = (user, id) => {
+  const job = active?.id === id ? active : finished.get(id);
+  if (!job || job.user_id !== user.id) return null;
+  if (job !== active) throw new AppError("This run has already finished.", 409);
+  if (!job.abort.signal.aborted) {
+    log(`Run ${id} cancelled by ${user.email}`);
+    job.abort.abort();
+    job.progress.message = "Cancelling — stopping safely…";
+    reportSoon(job);
+  }
+  return serialize(job);
+};
+
 const getActive = (user) => {
   if (!active) return { job: null, busy: false };
   if (active.user_id === user.id) return { job: serialize(active), busy: true };
@@ -177,10 +196,11 @@ const getActive = (user) => {
 const stopActive = async () => {
   if (!active) return;
   const job = active;
+  job.abort.abort();
   job.status = "FAILED";
-  job.error_message = "The desktop app was closed while this run was going. The Restore TO database was rolled back and left as it was.";
+  job.error_message = "The desktop app was closed while this run was going, so it was stopped.";
   job.error_status = 500;
   await reportFinish(job);
 };
 
-module.exports = { createJob, findJob, getActive, stopActive };
+module.exports = { cancelJob, createJob, findJob, getActive, stopActive };

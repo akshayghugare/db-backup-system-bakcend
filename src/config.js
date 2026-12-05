@@ -77,6 +77,9 @@ const config = {
     .map((value) => value.trim().replace(/\/$/, "").toLowerCase())
     .filter(Boolean),
   allowDockerLocalDb: (process.env.ALLOW_DOCKER_LOCAL_DB || "").trim().toLowerCase() === "true",
+  // SQLite databases are files: only the desktop app (agent mode) opens them. A self-hosted server can allow it with
+  // ALLOW_SQLITE_FILES=true — then every approved user can read/write SQLite files the server process can access.
+  allowSqliteFiles: (process.env.ALLOW_SQLITE_FILES || "").trim().toLowerCase() === "true",
   allowRegistration: (process.env.ALLOW_REGISTRATION || "true").trim().toLowerCase() !== "false",
   jwtSecret: jwtSecretFromEnv || crypto.randomBytes(48).toString("base64url"),
   jwtSecretGenerated: !jwtSecretFromEnv,

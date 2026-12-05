@@ -69,6 +69,7 @@ const ROUTES = {
   "GET /api/auth/me": { handler: authController.me, auth: true },
   "POST /api/test-connection": { handler: backupController.testConnection, auth: true, access: "approved" },
   "POST /api/tables": { handler: backupController.listTables, auth: true, access: "approved" },
+  "POST /api/databases": { handler: backupController.listDatabases, auth: true, access: "approved" },
   "POST /api/jobs": { handler: backupController.createJob, auth: true, access: "approved" },
   "GET /api/jobs": { handler: backupController.listJobs, auth: true, access: "approved" },
   "GET /api/jobs/active": { handler: backupController.getActiveJob, auth: true, access: "approved" },
@@ -89,6 +90,7 @@ const ROUTES = {
 
 const PARAM_ROUTES = [
   { method: "GET", pattern: /^\/api\/jobs\/([^/]+)$/, param: "id", handler: backupController.getJob, auth: true, access: "approved" },
+  { method: "POST", pattern: /^\/api\/jobs\/([^/]+)\/cancel$/, param: "id", handler: backupController.cancelJob, auth: true, access: "approved" },
   {
     method: "POST",
     pattern: /^\/api\/admin\/users\/([^/]+)\/approve$/,

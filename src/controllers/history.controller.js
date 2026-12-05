@@ -1,5 +1,6 @@
 "use strict";
 
+const { ENGINE_SPECS } = require("../engines/specs");
 const historyService = require("../services/history.service");
 const { AppError } = require("../errors");
 const { sendJson, wrap } = require("../http");
@@ -19,6 +20,8 @@ const readQuery = (query, user) => {
   if (requestedScope !== "all" && requestedScope !== "mine") throw new AppError('scope must be "all" or "mine"', 422);
   const status = (query.get("status") || "").toUpperCase();
   if (status && !STATUSES.has(status)) throw new AppError("status must be PENDING, IN_PROGRESS, COMPLETED or FAILED", 422);
+  const engine = (query.get("engine") || "").trim().toLowerCase();
+  if (engine && !ENGINE_SPECS[engine]) throw new AppError("engine is not a supported database type", 422);
   const search = (query.get("search") || "").trim();
   if (search.length > 100) throw new AppError("search is too long", 422);
   const limit = Math.min(100, Math.max(1, Number.parseInt(query.get("limit") || "20", 10) || 20));
@@ -35,7 +38,7 @@ const readQuery = (query, user) => {
     }
     scope = "user";
   }
-  return { isAdmin, scope, filterUserId, status: status || null, search: search || null, limit, offset };
+  return { isAdmin, scope, filterUserId, status: status || null, engine: engine || null, search: search || null, limit, offset };
 };
 
 const listHistory = async (req, res) => {
